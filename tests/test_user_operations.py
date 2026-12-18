@@ -105,6 +105,40 @@ def test_block_user_failure():
     client.block_user.assert_called_once_with("auth0%7Ctest_user_id")
 
 
+def test_block_user_fails_when_grant_revocation_fails():
+    """The user is blocked, but the result reports the failed grant revocation."""
+    client = _make_client()
+
+    client.get_user_sessions.return_value = APIResponse(
+        success=True, status_code=200, data={"sessions": []}
+    )
+    client.delete_user_grants.return_value = APIResponse(
+        success=False, status_code=500, error_message="Server error"
+    )
+    client.block_user.return_value = APIResponse(success=True, status_code=200)
+
+    result = block_user("auth0|test_user_id", client)
+
+    assert result is False
+    client.block_user.assert_called_once_with("auth0%7Ctest_user_id")
+
+
+def test_block_user_fails_when_session_revocation_fails():
+    """The user is blocked, but the result reports the failed session revocation."""
+    client = _make_client()
+
+    client.get_user_sessions.return_value = APIResponse(
+        success=False, status_code=500, error_message="Server error"
+    )
+    client.delete_user_grants.return_value = APIResponse(success=True, status_code=204)
+    client.block_user.return_value = APIResponse(success=True, status_code=200)
+
+    result = block_user("auth0|test_user_id", client)
+
+    assert result is False
+    client.block_user.assert_called_once_with("auth0%7Ctest_user_id")
+
+
 def test_block_user_with_rotate_password():
     client = _make_client()
 
@@ -601,9 +635,9 @@ def test_revoke_user_sessions_delete_failure():
         success=False, status_code=403, error_message="Forbidden"
     )
 
-    # Should not raise, just prints warning
-    revoke_user_sessions("auth0|test_user_id", client)
+    result = revoke_user_sessions("auth0|test_user_id", client)
 
+    assert result is False
     client.delete_session.assert_called_once_with("session1")
 
 

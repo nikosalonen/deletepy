@@ -5,10 +5,13 @@ from unittest.mock import patch
 from src.deletepy.core.auth0_client import APIResponse
 from src.deletepy.operations.batch_ops import (
     _delete_orphaned_user_if_empty,
+    _determine_user_category,
     _handle_identity_unlinking,
+    _handle_user_deletions,
     _lookup_and_delete_detached_user,
     _process_single_identity_unlink,
     _sweep_detached_social_users,
+    categorize_users,
 )
 
 
@@ -147,7 +150,7 @@ def test_process_single_identity_unlink_success_appends_target(
     targets: list[tuple[str, str]] = []
     user = {
         "user_id": "auth0|main",
-        "matching_connection": "facebook",
+        "matching_provider": "facebook",
         "social_id": "fb123",
     }
 
@@ -170,7 +173,7 @@ def test_process_single_identity_unlink_failure_no_target(
     targets: list[tuple[str, str]] = []
     user = {
         "user_id": "auth0|main",
-        "matching_connection": "facebook",
+        "matching_provider": "facebook",
         "social_id": "fb123",
     }
 
@@ -190,7 +193,7 @@ def test_process_single_identity_unlink_exception(mock_unlink, mock_client):
     targets: list[tuple[str, str]] = []
     user = {
         "user_id": "auth0|main",
-        "matching_connection": "facebook",
+        "matching_provider": "facebook",
         "social_id": "fb123",
     }
 
@@ -230,12 +233,12 @@ def test_handle_identity_unlinking_runs_sweep_after_loop(
     identities = [
         {
             "user_id": "auth0|main1",
-            "matching_connection": "facebook",
+            "matching_provider": "facebook",
             "social_id": "fb1",
         },
         {
             "user_id": "auth0|main2",
-            "matching_connection": "facebook",
+            "matching_provider": "facebook",
             "social_id": "fb2",
         },
     ]
@@ -263,12 +266,12 @@ def test_handle_identity_unlinking_skips_sweep_for_failed_unlinks(
     identities = [
         {
             "user_id": "auth0|main1",
-            "matching_connection": "facebook",
+            "matching_provider": "facebook",
             "social_id": "fb1",
         },
         {
             "user_id": "auth0|main2",
-            "matching_connection": "facebook",
+            "matching_provider": "facebook",
             "social_id": "fb2",
         },
     ]
@@ -356,7 +359,7 @@ def test_process_single_identity_unlink_skips_target_when_id_matches_primary(
     targets: list[tuple[str, str]] = []
     user = {
         "user_id": "facebook|fb123",
-        "matching_connection": "facebook",
+        "matching_provider": "facebook",
         "social_id": "fb123",
     }
 
@@ -403,3 +406,91 @@ def test_sweep_warns_when_shutdown_aborts_mid_loop(
     assert mock_client.get_user.call_count == 2
     warning_messages = [c.args[0] for c in mock_print_warning.call_args_list]
     assert any("1 detached user" in msg for msg in warning_messages)
+
+
+# ---------- user IDs with dots or extra segments ----------
+
+
+def test_handle_user_deletions_continues_past_apple_user(mock_client):
+    """An Apple user ID (contains dots) must not stop the deletion loop."""
+    mock_client.get_user_sessions.return_value = APIResponse(
+        success=True, status_code=200, data={"sessions": []}
+    )
+    mock_client.delete_user.return_value = APIResponse(success=True, status_code=204)
+    users = [
+        {"user_id": "apple|001234.0a1b2c3d.1234"},
+        {"user_id": "google-oauth2|123"},
+    ]
+
+    results = _handle_user_deletions(users, mock_client)
+
+    assert results == {"deleted_count": 2, "failed_deletions": 0}
+    assert mock_client.delete_user.call_count == 2
+
+
+# ---------- provider vs connection name ----------
+
+_DATABASE_IDENTITY = {
+    "provider": "auth0",
+    "connection": "Username-Password-Authentication",
+    "isSocial": False,
+    "user_id": "abc123",
+}
+
+
+def test_database_primary_user_is_protected():
+    """A user with a database identity is protected, whatever the connection is named."""
+    user = {
+        "user_id": "auth0|abc123",
+        "social_id": "123",
+        "identities": [
+            _DATABASE_IDENTITY,
+            {
+                "provider": "google-oauth2",
+                "connection": "google-oauth2",
+                "isSocial": True,
+                "user_id": "123",
+            },
+        ],
+    }
+
+    assert _determine_user_category(user, auto_delete=True) == "protected"
+
+
+@patch("src.deletepy.operations.batch_ops.unlink_user_identity")
+@patch("src.deletepy.operations.batch_ops._delete_orphaned_user_if_empty")
+def test_unlink_uses_provider_for_renamed_social_connection(
+    mock_orphan_check, mock_unlink, mock_client
+):
+    """Unlink path and detached user ID use the provider, not the connection name."""
+    mock_unlink.return_value = True
+    found_user = {
+        "user_id": "facebook|main",
+        "social_id": "123",
+        "identities": [
+            {
+                "provider": "facebook",
+                "connection": "facebook",
+                "isSocial": True,
+                "user_id": "main",
+            },
+            {
+                "provider": "google-oauth2",
+                "connection": "google-custom-name",
+                "isSocial": True,
+                "user_id": "123",
+            },
+        ],
+    }
+    _, identities_to_unlink, _ = categorize_users([found_user])
+    results = _empty_results()
+    targets: list[tuple[str, str]] = []
+
+    _process_single_identity_unlink(
+        identities_to_unlink[0], mock_client, results, targets
+    )
+
+    mock_unlink.assert_called_once_with(
+        "facebook|main", "google-oauth2", "123", mock_client
+    )
+    assert targets == [("google-oauth2", "123")]

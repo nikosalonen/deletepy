@@ -108,13 +108,14 @@ def block_user(
         rotate_password: If True, rotate user's password before blocking
 
     Returns:
-        bool: True if blocking succeeded, False otherwise
+        bool: True if the user was blocked and all sessions and grants were
+        revoked, False otherwise
     """
     print_info(f"Blocking user: {user_id}", user_id=user_id, operation="block_user")
 
     # First revoke all sessions and grants
-    revoke_user_sessions(user_id, client)
-    revoke_user_grants(user_id, client)
+    sessions_ok = revoke_user_sessions(user_id, client)
+    grants_ok = revoke_user_grants(user_id, client)
 
     # Rotate password if requested
     if rotate_password:
@@ -128,6 +129,14 @@ def block_user(
             user_id=user_id,
             operation="block_user",
         )
+        if not (sessions_ok and grants_ok):
+            print_warning(
+                f"User {user_id} is blocked, but not all sessions or grants "
+                "were revoked. Re-run to retry.",
+                user_id=user_id,
+                operation="block_user",
+            )
+            return False
         return True
     else:
         print_error(
@@ -415,7 +424,8 @@ def revoke_user_sessions(user_id: str, client: Auth0Client) -> bool:
     """Fetch all Auth0 sessions for a user and revoke them one by one.
 
     Returns:
-        bool: True if sessions were fetched successfully (even if empty), False on fetch failure
+        bool: True if every session was revoked (or there were none), False if
+        fetching the sessions or revoking any one of them failed
     """
     # Get list of sessions for the user
     sessions = _fetch_user_sessions(user_id, client)
@@ -430,9 +440,7 @@ def revoke_user_sessions(user_id: str, client: Auth0Client) -> bool:
         )
         return True
 
-    # Revoke each session
-    _revoke_individual_sessions(sessions, user_id, client)
-    return True
+    return _revoke_individual_sessions(sessions, user_id, client)
 
 
 def _fetch_user_sessions(
@@ -464,29 +472,38 @@ def _fetch_user_sessions(
 
 def _revoke_individual_sessions(
     sessions: list[dict[str, Any]], user_id: str, client: Auth0Client
-) -> None:
+) -> bool:
     """Revoke individual sessions for a user.
 
     Args:
         sessions: List of session objects
         user_id: Auth0 user ID
         client: Auth0 API client
+
+    Returns:
+        bool: True if every session with an ID was revoked
     """
+    all_revoked = True
     for session in sessions:
         session_id = session.get("id")
         if not session_id:
             continue
 
-        _revoke_single_session(session_id, user_id, client)
+        if not _revoke_single_session(session_id, user_id, client):
+            all_revoked = False
+    return all_revoked
 
 
-def _revoke_single_session(session_id: str, user_id: str, client: Auth0Client) -> None:
+def _revoke_single_session(session_id: str, user_id: str, client: Auth0Client) -> bool:
     """Revoke a single session.
 
     Args:
         session_id: Session ID to revoke
         user_id: Auth0 user ID
         client: Auth0 API client
+
+    Returns:
+        bool: True if the session was revoked
     """
     result = client.delete_session(session_id)
     if result.success:
@@ -496,14 +513,15 @@ def _revoke_single_session(session_id: str, user_id: str, client: Auth0Client) -
             session_id=session_id,
             operation="revoke_user_sessions",
         )
-    else:
-        print_warning(
-            f"Failed to revoke session {session_id} for user {user_id}: {result.error_message}",
-            user_id=user_id,
-            session_id=session_id,
-            error=result.error_message or "",
-            operation="revoke_user_sessions",
-        )
+        return True
+    print_warning(
+        f"Failed to revoke session {session_id} for user {user_id}: {result.error_message}",
+        user_id=user_id,
+        session_id=session_id,
+        error=result.error_message or "",
+        operation="revoke_user_sessions",
+    )
+    return False
 
 
 def revoke_user_grants(user_id: str, client: Auth0Client) -> bool:

@@ -558,8 +558,12 @@ deletepy cleanup-csv ids.csv prod --output-type=username
 
    ```text
    auth0|123456789
+   apple|001234.0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d.1234
+   samlp|my-saml-connection|john.doe@example.com
    user@example.com
    ```
+
+   A user ID is `provider|identifier`. The identifier may contain letters, numbers and `- _ . @ + : =`. Enterprise and custom connections add a connection segment, so IDs like `samlp|connection|id`, `oidc|connection|id` and `oauth2|connection|id` are accepted.
 
 2. **Social ID Files** - Social media IDs for identity management:
 
@@ -593,7 +597,8 @@ DeletePy provides sophisticated social identity management:
 - **Multi-Identity Users**: Only the matching social identity is unlinked, preserving the user account
 - **Detached Identity Cleanup**: After unlinking, if a user has no remaining identities, the user is automatically deleted
 - **Detached Social User Deletion**: Separate user accounts that have the unlinked social ID as their primary identity are automatically deleted
-- **Protected Users**: Users with Auth0 as main identity are protected from deletion
+- **Protected Users**: Multi-identity users who have a database (username and password) identity are skipped. This works whatever the database connection is named.
+- **Renamed Connections**: Unlinking uses the identity's provider (e.g. `google-oauth2`), so social connections with custom names work too
 - **Production Safety**: Explicit confirmation required with operation counts
 
 Example workflow:
@@ -673,7 +678,7 @@ deletepy unlink-social-ids social_ids.txt dev --dry-run
 
 - **Users to Delete**: Users where the social ID is their only/main identity
 - **Identities to Unlink**: Users with multiple identities where only the social identity will be removed
-- **Protected Users**: Users with Auth0 as main identity (will be skipped)
+- **Protected Users**: Multi-identity users who also have a database identity (will be skipped)
 - **Detailed Reasoning**: Why each user falls into their category
 - **Operation Counts**: Total numbers for each type of operation
 
@@ -789,6 +794,7 @@ make update-pre-commit
 - **Grant revocation** invalidates all refresh tokens and prevents new access tokens
 - **Access tokens** already issued remain valid until they expire
 - Grant revocation now handles refresh token invalidation automatically
+- **Partial failures count as failures**: if `users block` blocks a user but can't revoke a session or the grants, the user is still blocked but is listed as failed, with a warning. `revoke-grants-only` works the same way. Re-run the command to retry.
 
 ## Migration from Legacy CLI
 

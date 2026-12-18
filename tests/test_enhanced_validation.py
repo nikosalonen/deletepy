@@ -112,6 +112,22 @@ class TestAuth0UserIdValidation:
                 f"User ID {user_id} should be valid: {result.error_message}"
             )
 
+    def test_accepts_apple_enterprise_and_custom_connection_ids(self):
+        """IDs with dots, @ signs or a connection segment are valid Auth0 IDs."""
+        valid_ids = [
+            "apple|001234.0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d.1234",
+            "samlp|corp-saml|john.doe+test@example.com",
+            "oidc|my-oidc|abc123",
+            "oauth2|custom-conn|98765",
+            "waad|AbC+dEf=",
+        ]
+
+        for user_id in valid_ids:
+            result = InputValidator.validate_auth0_user_id_enhanced(user_id)
+            assert result.is_valid, (
+                f"User ID {user_id} should be valid: {result.error_message}"
+            )
+
     def test_invalid_user_ids(self):
         """Test invalid Auth0 user IDs."""
         invalid_ids = [
@@ -122,7 +138,8 @@ class TestAuth0UserIdValidation:
             "auth0|",
             "|123456",
             "auth0||double-pipe",
-            "auth0|user|extra-pipe",
+            "samlp|conn|",
+            "auth0|a/../b",
             "auth0 |space-before-pipe",
             "auth0| space-after-pipe",
             "auth0|user with spaces",

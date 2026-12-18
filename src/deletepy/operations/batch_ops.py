@@ -188,9 +188,11 @@ def _has_auth0_main_identity(identities: list[dict[str, Any]]) -> bool:
     Returns:
         bool: True if Auth0 is the main identity (non-social)
     """
+    # Database identities have provider "auth0". Their connection is the
+    # connection's own name, e.g. "Username-Password-Authentication".
     for identity in identities:
         if (
-            identity.get("connection") == "auth0"
+            identity.get("provider") == "auth0"
             and identity.get("isSocial", False) is False
         ):
             return True
@@ -210,14 +212,16 @@ def _create_user_record(user: dict[str, Any], reason: str) -> dict[str, str]:
     identities = user.get("identities", [])
     social_id = user.get("social_id", "")
     matching_identity = _find_matching_identity(identities, social_id)
-    matching_connection = (
-        matching_identity.get("connection", "") if matching_identity else ""
+    # The unlink endpoint and the detached user ID both use the provider
+    # (e.g. "google-oauth2"), which differs from a renamed connection's name.
+    matching_provider = (
+        matching_identity.get("provider", "") if matching_identity else ""
     )
 
     return {
         "user_id": user.get("user_id", ""),
         "email": user.get("email", ""),
-        "matching_connection": matching_connection,
+        "matching_provider": matching_provider,
         "social_id": social_id,
         "reason": reason,
     }
@@ -525,13 +529,13 @@ def _process_single_identity_unlink(
         user: User data with identity information
         client: Auth0 API client
         results: Results dictionary to update
-        detached_targets: Output list for (connection, social_id) pairs whose
+        detached_targets: Output list for (provider, social_id) pairs whose
             unlink succeeded, to be cleaned up in the deferred sweep
     """
     try:
         success = unlink_user_identity(
             user["user_id"],
-            user["matching_connection"],
+            user["matching_provider"],
             user["social_id"],
             client,
         )
@@ -543,11 +547,9 @@ def _process_single_identity_unlink(
             # primary itself was a social account), the sweep would otherwise
             # be able to delete the still-active primary on a transient
             # orphan-check failure.
-            detached_id = f"{user['matching_connection']}|{user['social_id']}"
+            detached_id = f"{user['matching_provider']}|{user['social_id']}"
             if detached_id != user["user_id"]:
-                detached_targets.append(
-                    (user["matching_connection"], user["social_id"])
-                )
+                detached_targets.append((user["matching_provider"], user["social_id"]))
         else:
             results["failed_unlinks"] += 1
     except Exception as e:
@@ -613,7 +615,7 @@ def _sweep_detached_social_users(
     """Delete detached user accounts produced by identity unlinking.
 
     When Auth0 unlinks a secondary identity, it creates a standalone user
-    whose ``user_id`` is ``"{connection}|{social_id}"``. We look it up directly
+    whose ``user_id`` is ``"{provider}|{social_id}"``. We look it up directly
     via GET-by-id (strongly consistent). The Auth0 search endpoint is
     eventually consistent and can miss accounts that have not yet been
     indexed, so it is unsuitable here.
@@ -622,7 +624,7 @@ def _sweep_detached_social_users(
     never split out.
 
     Args:
-        detached_targets: List of (connection, social_id) pairs collected
+        detached_targets: List of (provider, social_id) pairs collected
             during the unlink loop
         client: Auth0 API client
         results: Results dictionary to update
@@ -635,10 +637,10 @@ def _sweep_detached_social_users(
 
     processed = 0
     with live_progress(len(detached_targets), "Cleaning up detached users") as advance:
-        for connection, social_id in detached_targets:
+        for provider, social_id in detached_targets:
             if shutdown_requested():
                 break
-            _lookup_and_delete_detached_user(connection, social_id, client, results)
+            _lookup_and_delete_detached_user(provider, social_id, client, results)
             processed += 1
             advance()
 
@@ -653,7 +655,7 @@ def _sweep_detached_social_users(
 
 
 def _lookup_and_delete_detached_user(
-    connection: str,
+    provider: str,
     social_id: str,
     client: Auth0Client,
     results: dict[str, int],
@@ -661,12 +663,12 @@ def _lookup_and_delete_detached_user(
     """Look up a detached user by constructed user_id and delete if present.
 
     Args:
-        connection: Connection/provider name from the original identity
+        provider: Identity provider from the original identity (e.g. "google-oauth2")
         social_id: Social media ID
         client: Auth0 API client
         results: Results dictionary to update
     """
-    user_id = f"{connection}|{social_id}"
+    user_id = f"{provider}|{social_id}"
     encoded_id = secure_url_encode(user_id, "user ID")
     result = client.get_user(encoded_id)
 

@@ -243,16 +243,10 @@ class InputValidator:
                 ],
             )
 
-        # Split and validate parts
-        parts = user_id.split("|")
-        if len(parts) != 2:
-            return ValidationResult(
-                is_valid=False,
-                error_message="Auth0 user ID must have exactly one pipe (|) separator",
-                suggestions=["Format should be: connection|identifier"],
-            )
-
-        connection, identifier = parts
+        # Split on the first pipe only. The identifier can hold more pipes:
+        # enterprise and custom connections add a connection segment, as in
+        # "samlp|my-connection|john@example.com".
+        connection, identifier = user_id.split("|", 1)
 
         # Validate connection part
         if not connection:
@@ -274,11 +268,18 @@ class InputValidator:
                 error_message="Connection part contains invalid characters (only letters, numbers, hyphens, and underscores allowed)",
             )
 
-        # Check identifier format
-        if not re.match(r"^[a-zA-Z0-9\-_]+$", identifier):
+        if not all(identifier.split("|")):
             return ValidationResult(
                 is_valid=False,
-                error_message="Identifier part contains invalid characters (only letters, numbers, hyphens, and underscores allowed)",
+                error_message="Identifier part has an empty segment (two pipes in a row or a trailing pipe)",
+            )
+
+        # Check identifier format. Apple IDs contain dots, SAML IDs are often
+        # email addresses, and some IDs are base64 with "+" and "=".
+        if not re.match(r"^[a-zA-Z0-9\-_.@+:=|]+$", identifier):
+            return ValidationResult(
+                is_valid=False,
+                error_message="Identifier part contains invalid characters (only letters, numbers, and - _ . @ + : = | allowed)",
             )
 
         # Validate against known connection types
