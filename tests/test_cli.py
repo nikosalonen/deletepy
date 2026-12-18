@@ -368,6 +368,20 @@ class TestOperationHandler:
             mock_batch.assert_called_once_with(100)
             mock_time.assert_called_once_with(100, 50)
 
+    @patch("src.deletepy.cli.commands.get_user_id_from_email")
+    def test_resolve_user_identifier_enterprise_id_with_at_sign(self, mock_get_user_id):
+        """An enterprise user ID that ends in an email is used as a user ID."""
+        handler = OperationHandler()
+        invalid_user_ids: list[str] = []
+
+        result = handler._resolve_user_identifier(
+            "samlp|corp|john@example.com", MagicMock(), {}, [], invalid_user_ids
+        )
+
+        assert result == "samlp|corp|john@example.com"
+        assert invalid_user_ids == []
+        mock_get_user_id.assert_not_called()
+
     @patch("src.deletepy.utils.validators.InputValidator.validate_email_comprehensive")
     @patch("src.deletepy.cli.commands.get_user_id_from_email")
     def test_resolve_user_identifier_email(self, mock_get_user_id, mock_validate_email):

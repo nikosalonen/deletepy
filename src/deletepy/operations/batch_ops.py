@@ -96,7 +96,8 @@ def categorize_users(
         Tuple containing:
         - users_to_delete: Users that should be deleted
         - identities_to_unlink: Users where only the identity should be unlinked
-        - auth0_main_protected: Users with Auth0 as main identity (protected)
+        - auth0_main_protected: Multi-identity users whose main identity is a
+          database account (protected)
     """
     users_to_delete = []
     identities_to_unlink = []
@@ -112,7 +113,7 @@ def categorize_users(
             reason = (
                 "Main identity (protected)"
                 if not auto_delete
-                else "Auth0 main identity"
+                else "Database main identity"
             )
             auth0_main_protected.append(_create_user_record(user, reason))
 
@@ -136,15 +137,16 @@ def _determine_user_category(user: dict[str, Any], auto_delete: bool) -> str:
         return "skip"
 
     matching_identity = _find_matching_identity(identities, social_id)
-    if not matching_identity:
+    # Without a provider there is no safe unlink path, so leave the user alone
+    if not matching_identity or not matching_identity.get("provider"):
         return "skip"
 
     if _is_main_identity(identities):
         # Only one identity - this is the main identity
         return "delete" if auto_delete else "protected"
 
-    # Multiple identities - check if Auth0 is the main identity
-    if _has_auth0_main_identity(identities):
+    # Multiple identities - protect users whose main account is a database one
+    if _has_database_main_identity(identities):
         return "protected"
     return "unlink"
 
@@ -179,24 +181,26 @@ def _is_main_identity(identities: list[dict[str, Any]]) -> bool:
     return len(identities) == 1
 
 
-def _has_auth0_main_identity(identities: list[dict[str, Any]]) -> bool:
-    """Check if the user has Auth0 as their main identity.
+def _has_database_main_identity(identities: list[dict[str, Any]]) -> bool:
+    """Check if the user's main identity is a database (username and password) one.
+
+    Auth0 lists the main identity first. Database identities have provider
+    "auth0" whatever the connection is named (e.g.
+    "Username-Password-Authentication"), so match on the provider.
 
     Args:
         identities: List of user identities
 
     Returns:
-        bool: True if Auth0 is the main identity (non-social)
+        bool: True if the first identity is a non-social "auth0" identity
     """
-    # Database identities have provider "auth0". Their connection is the
-    # connection's own name, e.g. "Username-Password-Authentication".
-    for identity in identities:
-        if (
-            identity.get("provider") == "auth0"
-            and identity.get("isSocial", False) is False
-        ):
-            return True
-    return False
+    if not identities:
+        return False
+    main_identity = identities[0]
+    return (
+        main_identity.get("provider") == "auth0"
+        and main_identity.get("isSocial", False) is False
+    )
 
 
 def _create_user_record(user: dict[str, Any], reason: str) -> dict[str, str]:
@@ -332,21 +336,27 @@ def _print_category_details(
 
     if auth0_main_protected:
         _print_user_list(
-            "\nProtected users (Auth0 main identity):",
+            "\nProtected users (database main identity) are skipped. "
+            "Their social identity stays linked:",
             auth0_main_protected,
             "protected",
+            warn=True,
         )
 
 
-def _print_user_list(header: str, user_list: list[dict[str, Any]], action: str) -> None:
+def _print_user_list(
+    header: str, user_list: list[dict[str, Any]], action: str, warn: bool = False
+) -> None:
     """Print a formatted list of users.
 
     Args:
         header: Header text for the list
         user_list: List of user records to print
         action: Action type for logging context
+        warn: Print the header as a warning instead of info
     """
-    print_info(header, count=len(user_list))
+    show_header = print_warning if warn else print_info
+    show_header(header, count=len(user_list))
     for user in user_list:
         print_info(
             f"  {user['user_id']} ({user['email']}) - {user['reason']}",
@@ -376,7 +386,9 @@ def _handle_auto_delete_operations(
     total_operations = len(users_to_delete) + len(identities_to_unlink)
 
     if total_operations == 0:
-        print_success("\nNo operations to perform.", operation="auto_delete")
+        # Not a success message: protected users may still have the social
+        # identity linked.
+        print_info("\nNo users to delete or unlink.", operation="auto_delete")
         return
 
     if auto_delete:
@@ -453,13 +465,26 @@ def _handle_user_deletions(
             if shutdown_requested():
                 break
 
-            if delete_user(user["user_id"], client):
+            if _delete_user_or_report(user["user_id"], client):
                 deleted_count += 1
             else:
                 failed_deletions += 1
 
             advance()
     return {"deleted_count": deleted_count, "failed_deletions": failed_deletions}
+
+
+def _delete_user_or_report(user_id: str, client: Auth0Client) -> bool:
+    """Delete a user, turning a rejected user ID into a reported failure."""
+    try:
+        return delete_user(user_id, client)
+    except ValueError as e:
+        print_error(
+            f"Cannot delete user {user_id}: {e}",
+            user_id=user_id,
+            operation="delete_users",
+        )
+        return False
 
 
 def _handle_identity_unlinking(
@@ -532,13 +557,10 @@ def _process_single_identity_unlink(
         detached_targets: Output list for (provider, social_id) pairs whose
             unlink succeeded, to be cleaned up in the deferred sweep
     """
+    provider = user["matching_provider"]
+    social_id = user["social_id"]
     try:
-        success = unlink_user_identity(
-            user["user_id"],
-            user["matching_provider"],
-            user["social_id"],
-            client,
-        )
+        success = unlink_user_identity(user["user_id"], provider, social_id, client)
         if success:
             results["unlinked_count"] += 1
             _delete_orphaned_user_if_empty(user["user_id"], client, results)
@@ -547,9 +569,8 @@ def _process_single_identity_unlink(
             # primary itself was a social account), the sweep would otherwise
             # be able to delete the still-active primary on a transient
             # orphan-check failure.
-            detached_id = f"{user['matching_provider']}|{user['social_id']}"
-            if detached_id != user["user_id"]:
-                detached_targets.append((user["matching_provider"], user["social_id"]))
+            if f"{provider}|{social_id}" != user["user_id"]:
+                detached_targets.append((provider, social_id))
         else:
             results["failed_unlinks"] += 1
     except Exception as e:
@@ -669,7 +690,17 @@ def _lookup_and_delete_detached_user(
         results: Results dictionary to update
     """
     user_id = f"{provider}|{social_id}"
-    encoded_id = secure_url_encode(user_id, "user ID")
+    try:
+        encoded_id = secure_url_encode(user_id, "user ID")
+    except ValueError as e:
+        # Its state is unknown, so count it with the other lookup failures
+        print_error(
+            f"Cannot look up detached user {user_id}: {e}",
+            user_id=user_id,
+            operation="lookup_detached_user",
+        )
+        results["orphaned_users_lookup_failed"] += 1
+        return
     result = client.get_user(encoded_id)
 
     if result.success:

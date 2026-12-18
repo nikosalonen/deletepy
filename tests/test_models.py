@@ -146,6 +146,16 @@ class TestProcessingResultsSerialization:
         assert restored.force_otp_orphaned == ["auth0|3"]
         assert restored.to_dict() == original.to_dict()
 
+    def test_revocation_incomplete_round_trip(self):
+        from src.deletepy.models.checkpoint import ProcessingResults
+
+        original = ProcessingResults(revocation_incomplete=["auth0|1"])
+
+        restored = ProcessingResults.from_dict(original.to_dict())
+
+        assert restored.revocation_incomplete == ["auth0|1"]
+        assert ProcessingResults.from_dict({}).revocation_incomplete == []
+
     def test_failed_users_round_trip(self):
         from src.deletepy.models.checkpoint import ProcessingResults
 

@@ -7,7 +7,7 @@ from typing import Any
 from rich.panel import Panel
 
 from ..core.auth0_client import Auth0Client
-from ..utils.auth_utils import validate_auth0_user_id
+from ..utils.auth_utils import looks_like_email, validate_auth0_user_id
 from ..utils.display_utils import (
     live_progress,
     shutdown_requested,
@@ -190,7 +190,7 @@ def _resolve_user_identifier(
 ) -> str | None:
     """Resolve user identifier (email or user ID) to a valid user ID."""
     # If input is an email, resolve to user_id
-    if "@" in user_id and user_id.count("@") == 1 and len(user_id.split("@")[1]) > 0:
+    if looks_like_email(user_id) and user_id.count("@") == 1 and user_id.split("@")[1]:
         try:
             resolved_ids = get_user_id_from_email(user_id, client)
 

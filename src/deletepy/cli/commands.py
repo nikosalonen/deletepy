@@ -31,6 +31,7 @@ from ..operations.user_ops import (
     get_user_email,
     get_user_id_from_email,
 )
+from ..utils.auth_utils import looks_like_email
 from ..utils.checkpoint_manager import CheckpointManager
 from ..utils.display_utils import (
     CYAN,
@@ -227,7 +228,7 @@ class OperationHandler:
         from ..utils.validators import InputValidator
 
         # If input looks like an email, validate and resolve to user_id
-        if "@" in user_id:
+        if looks_like_email(user_id):
             # Validate email format comprehensively
             email_result = InputValidator.validate_email_comprehensive(user_id)
             if not email_result.is_valid:
@@ -363,7 +364,7 @@ class OperationHandler:
                 sanitized_line = SecurityValidator.sanitize_user_input(line)
                 if sanitized_line:
                     # Validate email format if it looks like an email
-                    if "@" in sanitized_line:
+                    if looks_like_email(sanitized_line):
                         email_result = InputValidator.validate_email_comprehensive(
                             sanitized_line
                         )

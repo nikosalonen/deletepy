@@ -120,6 +120,7 @@ class TestAuth0UserIdValidation:
             "oidc|my-oidc|abc123",
             "oauth2|custom-conn|98765",
             "waad|AbC+dEf=",
+            "auth0|user|extra-pipe",
         ]
 
         for user_id in valid_ids:
@@ -138,7 +139,12 @@ class TestAuth0UserIdValidation:
             "auth0|",
             "|123456",
             "auth0||double-pipe",
+            "auth0|a||b",
+            "auth0|||",
             "samlp|conn|",
+            "samlp|shib|abc/def=",
+            "auth0|a%2Fb",
+            "auth0|j\u00f6rg",
             "auth0|a/../b",
             "auth0 |space-before-pipe",
             "auth0| space-after-pipe",
@@ -190,7 +196,7 @@ class TestAuth0UserIdValidation:
         result = InputValidator.validate_auth0_user_id_enhanced(unknown_connection)
         assert result.is_valid  # Still valid but has warnings
         assert len(result.warnings) > 0
-        assert "unknown connection type" in result.warnings[0].lower()
+        assert "unknown provider" in result.warnings[0].lower()
 
     def test_user_id_suggestions(self):
         """Test user ID validation suggestions."""
@@ -199,7 +205,12 @@ class TestAuth0UserIdValidation:
         result = InputValidator.validate_auth0_user_id_enhanced(no_pipe)
         assert not result.is_valid
         assert len(result.suggestions) > 0
-        assert "connection|identifier" in result.suggestions[0]
+        assert "provider|identifier" in result.suggestions[0]
+
+    def test_empty_segment_has_its_own_message(self):
+        result = InputValidator.validate_auth0_user_id_enhanced("samlp|conn|")
+        assert not result.is_valid
+        assert "empty segment" in result.error_message
 
 
 class TestUrlEncodingValidation:

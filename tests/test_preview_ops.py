@@ -258,6 +258,21 @@ class TestHelperFunctions:
         assert resolved == "auth0|123456789"
         assert len(result.invalid_user_ids) == 0
 
+    def test_resolve_user_identifier_enterprise_id_with_at_sign(self):
+        """An enterprise user ID that ends in an email is not looked up as an email."""
+        result = PreviewResult(operation="delete", total_users=1)
+        client = MagicMock()
+
+        with patch(
+            "src.deletepy.operations.preview_ops.get_user_id_from_email"
+        ) as mock_lookup:
+            resolved = _resolve_user_identifier(
+                "samlp|corp|john@example.com", client, result
+            )
+
+        assert resolved == "samlp|corp|john@example.com"
+        mock_lookup.assert_not_called()
+
     def test_resolve_user_identifier_invalid_user_id(self):
         """Test resolving invalid user ID."""
         result = PreviewResult(operation="delete", total_users=1)

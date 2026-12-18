@@ -11,7 +11,7 @@ from ..models.checkpoint import (
     CheckpointStatus,
     OperationType,
 )
-from ..utils.auth_utils import validate_auth0_user_id
+from ..utils.auth_utils import looks_like_email, validate_auth0_user_id
 from ..utils.checkpoint_manager import CheckpointManager
 from ..utils.checkpoint_utils import (
     CheckpointConfig,
@@ -58,6 +58,9 @@ class UserOperationOptions:
     rotate_password: bool = False
     force_otp: bool = False
 
+
+# Sessions are listed 100 per page. This only stops a cursor that never ends.
+_MAX_SESSION_PAGES = 1000
 
 # All fields must remain immutable scalars — this instance is shared across
 # every call site that takes the default.
@@ -111,40 +114,51 @@ def block_user(
         bool: True if the user was blocked and all sessions and grants were
         revoked, False otherwise
     """
+    blocked, revocation_complete = _block_user_steps(user_id, client, rotate_password)
+    return blocked and revocation_complete
+
+
+def _block_user_steps(
+    user_id: str, client: Auth0Client, rotate_password: bool
+) -> tuple[bool, bool]:
+    """Revoke sessions and grants, optionally rotate the password, then block.
+
+    A failed revocation does not stop the block. The caller gets both results
+    so it can report "blocked, but revocation incomplete" on its own.
+
+    Returns:
+        tuple[bool, bool]: (blocked, revocation_complete)
+    """
     print_info(f"Blocking user: {user_id}", user_id=user_id, operation="block_user")
 
-    # First revoke all sessions and grants
     sessions_ok = revoke_user_sessions(user_id, client)
     grants_ok = revoke_user_grants(user_id, client)
+    revocation_complete = sessions_ok and grants_ok
 
-    # Rotate password if requested
     if rotate_password:
         rotate_user_password(user_id, client)
 
     encoded_id = secure_url_encode(user_id, "user ID")
     result = client.block_user(encoded_id)
-    if result.success:
-        print_success(
-            f"Successfully blocked user {user_id}",
-            user_id=user_id,
-            operation="block_user",
-        )
-        if not (sessions_ok and grants_ok):
-            print_warning(
-                f"User {user_id} is blocked, but not all sessions or grants "
-                "were revoked. Re-run to retry.",
-                user_id=user_id,
-                operation="block_user",
-            )
-            return False
-        return True
-    else:
+    if not result.success:
         print_error(
             f"Error blocking user {user_id}: {result.error_message}",
             user_id=user_id,
             operation="block_user",
         )
-        return False
+        return False, revocation_complete
+
+    print_success(
+        f"Successfully blocked user {user_id}", user_id=user_id, operation="block_user"
+    )
+    if not revocation_complete:
+        print_warning(
+            f"User {user_id} is blocked, but not all sessions or grants were "
+            "revoked. Re-run to retry.",
+            user_id=user_id,
+            operation="block_user",
+        )
+    return True, revocation_complete
 
 
 def set_requires_additional_verification(user_id: str, client: Auth0Client) -> bool:
@@ -424,8 +438,8 @@ def revoke_user_sessions(user_id: str, client: Auth0Client) -> bool:
     """Fetch all Auth0 sessions for a user and revoke them one by one.
 
     Returns:
-        bool: True if every session was revoked (or there were none), False if
-        fetching the sessions or revoking any one of them failed
+        bool: True if no sessions were found or every session with an ID was
+        revoked, False if fetching the sessions or revoking any one failed
     """
     # Get list of sessions for the user
     sessions = _fetch_user_sessions(user_id, client)
@@ -453,18 +467,34 @@ def _fetch_user_sessions(
         client: Auth0 API client
 
     Returns:
-        Optional[List[Dict[str, Any]]]: List of sessions or None if request failed
+        Optional[List[Dict[str, Any]]]: All sessions across every page, or None
+        if a request failed
     """
     encoded_id = secure_url_encode(user_id, "user ID")
-    result = client.get_user_sessions(encoded_id)
-    if result.success:
-        if result.data and isinstance(result.data, dict):
-            return cast(list[dict[str, Any]], result.data.get("sessions", []))
-        return []
+    sessions: list[dict[str, Any]] = []
+    cursor: str | None = None
+    for _ in range(_MAX_SESSION_PAGES):
+        if cursor:
+            result = client.get_user_sessions(encoded_id, from_cursor=cursor)
+        else:
+            result = client.get_user_sessions(encoded_id)
+        if not result.success:
+            print_error(
+                f"Error fetching sessions for user {user_id}: {result.error_message}",
+                user_id=user_id,
+                error=result.error_message or "",
+                operation="revoke_user_sessions",
+            )
+            return None
+        data = result.data if isinstance(result.data, dict) else {}
+        sessions.extend(cast(list[dict[str, Any]], data.get("sessions", [])))
+        cursor = data.get("next")
+        if not cursor:
+            return sessions
+
     print_error(
-        f"Error fetching sessions for user {user_id}: {result.error_message}",
+        f"Stopped listing sessions for user {user_id} after {_MAX_SESSION_PAGES} pages",
         user_id=user_id,
-        error=result.error_message or "",
         operation="revoke_user_sessions",
     )
     return None
@@ -821,6 +851,7 @@ def _initialize_batch_processing_state() -> dict[str, Any]:
         "invalid_user_ids": [],
         "force_otp_failed": [],
         "force_otp_orphaned": [],
+        "revocation_incomplete": [],
         "failed_users": [],
     }
 
@@ -916,6 +947,9 @@ def _process_and_update_batch(
     tracking_state["force_otp_orphaned"].extend(
         batch_results.get("force_otp_orphaned", [])
     )
+    tracking_state["revocation_incomplete"].extend(
+        batch_results.get("revocation_incomplete", [])
+    )
     tracking_state["failed_users"].extend(batch_results.get("failed_users", []))
 
     # Update checkpoint progress
@@ -927,6 +961,7 @@ def _process_and_update_batch(
         "invalid_user_ids": batch_results.get("invalid_user_ids", []),
         "force_otp_failed": batch_results.get("force_otp_failed", []),
         "force_otp_orphaned": batch_results.get("force_otp_orphaned", []),
+        "revocation_incomplete": batch_results.get("revocation_incomplete", []),
         "failed_users": batch_results.get("failed_users", []),
     }
 
@@ -965,7 +1000,12 @@ def _finalize_batch_processing(
     results = checkpoint.results
     # Report failures first: they are what the operator must act on, and the
     # summary below makes API calls that could raise and skip this report.
-    _report_failed_users(results.failed_users, operation, checkpoint.checkpoint_id)
+    _report_failed_users(
+        results.failed_users,
+        operation,
+        checkpoint.checkpoint_id,
+        revocation_incomplete=results.revocation_incomplete,
+    )
     _print_user_operation_summary(
         results.processed_count,
         results.skipped_count,
@@ -987,45 +1027,72 @@ def _finalize_batch_processing(
 
 
 def _report_failed_users(
-    failed_users: list[str], operation: str, checkpoint_id: str
+    failed_users: list[str],
+    operation: str,
+    checkpoint_id: str,
+    revocation_incomplete: list[str] | None = None,
 ) -> None:
-    """List users whose operation failed and write them to a retry file.
+    """List users who need another run and write them to a retry file.
 
     The file is written to the current directory as
     failed_<operation>_<checkpoint_id>.txt, one resolved user ID per line.
     Use it as the input file for a new run with the same env and flags.
-    IDs that the input validator rejects (for example Apple IDs with dots, or
-    SAML IDs with two pipes) will be skipped as invalid on that run.
+    Re-running block on a user who is already blocked is safe: it retries the
+    session and grant revocation.
 
     Args:
         failed_users: Resolved user IDs whose primary operation failed
         operation: Operation that was performed
         checkpoint_id: Checkpoint ID, used to give the retry file a unique name
+        revocation_incomplete: Users who were blocked, but whose sessions or
+            grants were not all revoked
     """
-    from ..utils.display_utils import RESET, YELLOW
-
-    if not failed_users:
+    revocation_incomplete = revocation_incomplete or []
+    retry_ids = failed_users + revocation_incomplete
+    if not retry_ids:
         return
 
-    print_warning(f"\nThe {operation} operation failed for {len(failed_users)} users:")
-    for user_id in failed_users:
-        print_warning(f"  {YELLOW}{user_id}{RESET}")
+    if failed_users:
+        _print_user_ids(
+            f"\nThe {operation} operation failed for {len(failed_users)} users:",
+            failed_users,
+        )
+    if revocation_incomplete:
+        _print_user_ids(
+            f"\nBlocked, but revocation incomplete ({len(revocation_incomplete)}): "
+            "these users are blocked, but some sessions or grants were not revoked:",
+            revocation_incomplete,
+        )
 
+    _write_retry_file(retry_ids, operation, checkpoint_id)
+
+
+def _write_retry_file(user_ids: list[str], operation: str, checkpoint_id: str) -> None:
+    """Write user IDs to failed_<operation>_<checkpoint_id>.txt for a re-run."""
     retry_file = f"failed_{operation}_{checkpoint_id}.txt"
     try:
         with safe_file_write(retry_file) as f:
-            f.write("\n".join(failed_users) + "\n")
+            f.write("\n".join(user_ids) + "\n")
     except FileOperationError as e:
         print_error(
-            f"Could not write retry file {retry_file}: {e}. The failed user IDs "
+            f"Could not write retry file {retry_file}: {e}. The user IDs "
             f"are still stored in checkpoint {checkpoint_id}."
         )
         return
     print_warning(
-        f"Wrote {len(failed_users)} failed user IDs to "
+        f"Wrote {len(user_ids)} user IDs to "
         f"{os.path.abspath(retry_file)}. To retry, run the same command with "
         "this file as input (same env and flags)."
     )
+
+
+def _print_user_ids(header: str, user_ids: list[str]) -> None:
+    """Print a warning header followed by one highlighted user ID per line."""
+    from ..utils.display_utils import RESET, YELLOW
+
+    print_warning(header)
+    for user_id in user_ids:
+        print_warning(f"  {YELLOW}{user_id}{RESET}")
 
 
 def _process_users_in_batch(
@@ -1052,38 +1119,47 @@ def _process_users_in_batch(
             if shutdown_requested():
                 break
             results["handled_items"].append(user_id)
-
-            # Sanitize user input first
-            user_id = SecurityValidator.sanitize_user_input(user_id)
-            if not user_id:
-                advance()
-                continue
-
-            # Resolve user identifier
-            resolved_user_id = _resolve_user_identifier_for_batch(
-                user_id, client, results
-            )
-
-            if resolved_user_id is None:
-                results["skipped_count"] += 1
-                advance()
-                continue
-
-            # Perform the operation
-            success = _execute_user_operation(
-                operation, resolved_user_id, client, options, results
-            )
-            if success:
-                results["processed_count"] += 1
-            else:
-                results["skipped_count"] += 1
-                # Recorded so the user is not lost: it is marked processed in
-                # the checkpoint, so resume will not retry it.
-                results["failed_users"].append(resolved_user_id)
-
+            _process_single_user(user_id, client, operation, results, options)
             advance()
 
     return results
+
+
+def _process_single_user(
+    user_id: str,
+    client: Auth0Client,
+    operation: str,
+    results: dict[str, Any],
+    options: UserOperationOptions,
+) -> None:
+    """Resolve one input line, run the operation on it and record the outcome."""
+    user_id = SecurityValidator.sanitize_user_input(user_id)
+    if not user_id:
+        return
+
+    resolved_user_id = _resolve_user_identifier_for_batch(user_id, client, results)
+    if resolved_user_id is None:
+        results["skipped_count"] += 1
+        return
+
+    try:
+        success = _execute_user_operation(
+            operation, resolved_user_id, client, options, results
+        )
+    except ValueError as e:
+        # An API call refused the ID before changing anything. Record it and
+        # keep going, so one bad ID cannot stop the whole run.
+        results["invalid_user_ids"].append(f"{resolved_user_id} ({e})")
+        results["skipped_count"] += 1
+        return
+
+    if success:
+        results["processed_count"] += 1
+    else:
+        results["skipped_count"] += 1
+        # Recorded so the user is not lost: it is marked processed in
+        # the checkpoint, so resume will not retry it.
+        results["failed_users"].append(resolved_user_id)
 
 
 def _process_user_batch(
@@ -1111,6 +1187,7 @@ def _process_user_batch(
         "invalid_user_ids": [],
         "force_otp_failed": [],
         "force_otp_orphaned": [],
+        "revocation_incomplete": [],
         "failed_users": [],
         "handled_items": [],
     }
@@ -1135,7 +1212,7 @@ def _resolve_user_identifier_for_batch(
         Optional[str]: Valid user ID if found, None if should skip
     """
     # If input is an email, resolve to user_id
-    if "@" in user_id and user_id.count("@") == 1 and len(user_id.split("@")[1]) > 0:
+    if looks_like_email(user_id) and user_id.count("@") == 1 and user_id.split("@")[1]:
         resolved_ids = get_user_id_from_email(user_id, client)
         if not resolved_ids:
             results["not_found_users"].append(user_id)
@@ -1143,6 +1220,13 @@ def _resolve_user_identifier_for_batch(
 
         if len(resolved_ids) > 1:
             results["multiple_users"][user_id] = resolved_ids
+            return None
+
+        # Checked here so an ID the API calls can't take is reported, not fatal
+        if not validate_auth0_user_id(resolved_ids[0]):
+            results["invalid_user_ids"].append(
+                f"{resolved_ids[0]} (resolved from {user_id})"
+            )
             return None
 
         return resolved_ids[0]
@@ -1153,6 +1237,25 @@ def _resolve_user_identifier_for_batch(
         return None
 
     return user_id
+
+
+def _block_and_record(
+    user_id: str,
+    client: Auth0Client,
+    options: UserOperationOptions,
+    results: dict[str, Any] | None,
+) -> bool:
+    """Block a user. Record users who were blocked but not fully revoked.
+
+    Returns:
+        bool: True if the block call succeeded
+    """
+    blocked, revocation_complete = _block_user_steps(
+        user_id, client, options.rotate_password
+    )
+    if blocked and not revocation_complete and results is not None:
+        results.setdefault("revocation_incomplete", []).append(user_id)
+    return blocked
 
 
 def _execute_user_operation(
@@ -1169,9 +1272,9 @@ def _execute_user_operation(
         user_id: Auth0 user ID
         client: Auth0 API client
         options: Operation modifiers (rotate_password, force_otp)
-        results: Optional results dict. force_otp outcomes are appended to its
-            "force_otp_failed" / "force_otp_orphaned" lists so they can be
-            surfaced in the summary rather than only logged per user.
+        results: Optional results dict for the summary. Gets force_otp outcomes
+            ("force_otp_failed", "force_otp_orphaned") and partly revoked blocks
+            ("revocation_incomplete"), so they are not only logged per user.
 
     Returns:
         bool: True if the primary operation succeeded, False otherwise
@@ -1188,7 +1291,7 @@ def _execute_user_operation(
         force_otp_applied = force_otp_ok
 
     if operation == "block":
-        primary_ok = block_user(user_id, client, options.rotate_password)
+        primary_ok = _block_and_record(user_id, client, options, results)
     elif operation == "delete":
         primary_ok = delete_user(user_id, client)
     elif operation == "revoke-grants-only":

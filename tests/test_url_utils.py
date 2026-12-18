@@ -196,3 +196,25 @@ class TestEdgeCases:
 
 if __name__ == "__main__":
     pytest.main([__file__])
+
+
+class TestEnterpriseAndAppleIds:
+    """User IDs with extra pipes, dots, @, + and = encode as one path segment."""
+
+    @pytest.mark.parametrize(
+        ("user_id", "encoded"),
+        [
+            (
+                "samlp|corp|john.doe+test@example.com",
+                "samlp%7Ccorp%7Cjohn.doe%2Btest%40example.com",
+            ),
+            ("waad|AbC+dEf=", "waad%7CAbC%2BdEf%3D"),
+            ("apple|001234.abc.1234", "apple%7C001234.abc.1234"),
+        ],
+    )
+    def test_encodes_to_single_path_segment(self, user_id, encoded):
+        assert secure_url_encode(user_id, "user ID") == encoded
+
+    def test_error_names_the_rejected_value(self):
+        with pytest.raises(ValueError, match=r"samlp\|shib\|abc/def="):
+            secure_url_encode("samlp|shib|abc/def=", "user ID")

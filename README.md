@@ -18,7 +18,7 @@ A comprehensive Python tool for managing Auth0 users with support for bulk opera
 - **Identity unlinking** (`unlink-social-ids`) - Smart social identity management:
   - Unlinks social identities from multi-identity users
   - Deletes users with only the matching social identity
-  - Protects users with Auth0 as main identity
+  - Skips users whose main identity is a database (username and password) account
 - **Revoke-only mode** (`revoke-grants-only`) - Revoke sessions and grants without blocking/deleting
 - **Block status checking** (`check-unblocked`) - Identify users who are not currently blocked
 - **Domain validation** (`check-domains`) - Check email domains against blocklists with optional bulk actions
@@ -563,7 +563,7 @@ deletepy cleanup-csv ids.csv prod --output-type=username
    user@example.com
    ```
 
-   A user ID is `provider|identifier`. The identifier may contain letters, numbers and `- _ . @ + : =`. Enterprise and custom connections add a connection segment, so IDs like `samlp|connection|id`, `oidc|connection|id` and `oauth2|connection|id` are accepted.
+   A user ID is `provider|identifier`. The identifier may contain letters, numbers and `- _ . @ + : =`. Enterprise and custom connections add a second pipe and a connection name, as in `samlp|my-connection|john@example.com`, `oidc|connection|id` or `oauth2|connection|id`. IDs with an empty segment, such as `auth0||x`, are rejected. A line that contains a `|` is always read as a user ID, even if it also contains an `@`.
 
 2. **Social ID Files** - Social media IDs for identity management:
 
@@ -597,7 +597,7 @@ DeletePy provides sophisticated social identity management:
 - **Multi-Identity Users**: Only the matching social identity is unlinked, preserving the user account
 - **Detached Identity Cleanup**: After unlinking, if a user has no remaining identities, the user is automatically deleted
 - **Detached Social User Deletion**: Separate user accounts that have the unlinked social ID as their primary identity are automatically deleted
-- **Protected Users**: Multi-identity users who have a database (username and password) identity are skipped. This works whatever the database connection is named.
+- **Protected Users**: Multi-identity users whose main identity is a database (username and password) account are skipped, and their social identity stays linked. This works whatever the database connection is named. The run lists these users as a warning.
 - **Renamed Connections**: Unlinking uses the identity's provider (e.g. `google-oauth2`), so social connections with custom names work too
 - **Production Safety**: Explicit confirmation required with operation counts
 
@@ -678,7 +678,7 @@ deletepy unlink-social-ids social_ids.txt dev --dry-run
 
 - **Users to Delete**: Users where the social ID is their only/main identity
 - **Identities to Unlink**: Users with multiple identities where only the social identity will be removed
-- **Protected Users**: Multi-identity users who also have a database identity (will be skipped)
+- **Protected Users**: Multi-identity users whose main identity is a database account (will be skipped)
 - **Detailed Reasoning**: Why each user falls into their category
 - **Operation Counts**: Total numbers for each type of operation
 
@@ -704,6 +704,7 @@ deletepy unlink-social-ids social_ids.txt dev --dry-run
 The tool requires appropriate Auth0 Management API scopes:
 
 - `read:users` - for user lookups and identity management
+- `read:sessions` - for listing a user's sessions before revoking them
 - `delete:users` - for user deletion
 - `update:users` - for user blocking
 - `delete:sessions` - for session revocation (Enterprise plan)
@@ -790,11 +791,13 @@ make update-pre-commit
 
 ### Session & Grant Management
 
-- **Session revocation** logs users out of all Auth0 SSO/browser sessions
+- **Session revocation** logs users out of all Auth0 SSO/browser sessions. Every page of the session list is fetched, so users with many sessions are fully logged out.
 - **Grant revocation** invalidates all refresh tokens and prevents new access tokens
 - **Access tokens** already issued remain valid until they expire
 - Grant revocation now handles refresh token invalidation automatically
-- **Partial failures count as failures**: if `users block` blocks a user but can't revoke a session or the grants, the user is still blocked but is listed as failed, with a warning. `revoke-grants-only` works the same way. Re-run the command to retry.
+- **Partial blocks are reported**: if `users block` blocks a user but can't revoke a session or the grants, the summary lists the user under "Blocked, but revocation incomplete". These users are added to the retry file. Re-running block on them is safe and retries the revocation.
+- `revoke-grants-only` lists a user as failed if any session or the grants could not be revoked.
+- Password rotation failures are logged, but they don't count as failures.
 
 ## Migration from Legacy CLI
 
