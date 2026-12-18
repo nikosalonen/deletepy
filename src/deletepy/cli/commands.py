@@ -9,7 +9,8 @@ import click
 
 from ..core.auth import get_access_token
 from ..core.auth0_client import Auth0Client, create_client_from_token
-from ..core.config import get_base_url
+from ..core.config import get_base_url, get_env_config
+from ..core.exceptions import AuthConfigError
 from ..models.checkpoint import Checkpoint, CheckpointStatus, OperationType
 from ..operations.batch_ops import (
     CheckpointOperationConfig,
@@ -40,6 +41,8 @@ from ..utils.display_utils import (
     RESET,
     YELLOW,
     confirm_action,
+    confirm_in_production,
+    count_of,
     live_progress,
 )
 from ..utils.file_utils import read_user_ids_generator
@@ -186,6 +189,7 @@ class OperationHandler:
         operation: str,
         total_users: int,
         options: UserOperationOptions | None = None,
+        tenant: str | None = None,
     ) -> bool:
         """Confirm production operation with user.
 
@@ -194,6 +198,7 @@ class OperationHandler:
             total_users: Number of users to process
             options: Per-user modifiers whose side effects are disclosed in the
                 confirmation prompt
+            tenant: Auth0 domain the run will use, shown in the prompt
 
         Returns:
             bool: True if confirmed, False otherwise
@@ -202,8 +207,23 @@ class OperationHandler:
 
         options = options or UserOperationOptions()
         return confirm_production_operation(
-            operation, total_users, options.rotate_password, options.force_otp
+            operation,
+            total_users,
+            options.rotate_password,
+            options.force_otp,
+            tenant=tenant,
         )
+
+    @staticmethod
+    def _tenant_for_env(env: str) -> str | None:
+        """Auth0 domain an env's credentials point at, or None if not configured.
+
+        Used where no client exists yet, such as before a resume.
+        """
+        try:
+            return str(get_env_config(env)["domain"])
+        except AuthConfigError:
+            return None
 
     def _resolve_user_identifier(
         self,
@@ -349,48 +369,99 @@ class OperationHandler:
         except Exception as e:
             self._handle_operation_error(e, "Check domains")
 
+    @staticmethod
+    def _valid_export_lines(lines: list[str]) -> list[str]:
+        """Keep the export input lines that are usable.
+
+        Lines that look like emails must pass email validation. Other lines
+        are kept as user IDs or other identifiers.
+        """
+        from ..utils.validators import InputValidator, SecurityValidator
+
+        emails = []
+        for line in lines:
+            sanitized_line = SecurityValidator.sanitize_user_input(line)
+            if not sanitized_line:
+                continue
+            if not looks_like_email(sanitized_line):
+                emails.append(sanitized_line)
+                continue
+            email_result = InputValidator.validate_email_comprehensive(sanitized_line)
+            if not email_result.is_valid:
+                click.echo(
+                    f"{RED}Invalid email skipped: {sanitized_line} - "
+                    f"{email_result.error_message}{RESET}"
+                )
+                continue
+            emails.append(sanitized_line)
+            for warning in email_result.warnings:
+                click.echo(
+                    f"{YELLOW}Email validation warning for {sanitized_line}: "
+                    f"{warning}{RESET}"
+                )
+        return emails
+
+    @staticmethod
+    def _valid_user_id_lines(lines: list[str]) -> list[str]:
+        """Keep the input lines that are valid Auth0 user IDs."""
+        from ..utils.validators import InputValidator, SecurityValidator
+
+        user_ids = []
+        for line in lines:
+            sanitized_line = SecurityValidator.sanitize_user_input(line)
+            if not sanitized_line:
+                continue
+            result = InputValidator.validate_auth0_user_id_enhanced(sanitized_line)
+            if not result.is_valid:
+                click.echo(
+                    f"{RED}Invalid user ID skipped: {sanitized_line} - "
+                    f"{result.error_message}{RESET}"
+                )
+                continue
+            user_ids.append(sanitized_line)
+            for warning in result.warnings:
+                click.echo(
+                    f"{YELLOW}User ID validation warning for {sanitized_line}: "
+                    f"{warning}{RESET}"
+                )
+        return user_ids
+
+    @staticmethod
+    def _confirm_export(
+        env: str, client: Auth0Client, summary: str, output_file: str
+    ) -> bool:
+        """Ask before reading user data from production. Dev needs no prompt."""
+        if env == "dev":
+            return True
+        return confirm_in_production(
+            summary,
+            [
+                "Reads user data from Auth0. Nothing in Auth0 is changed.",
+                f"Writes the results to {output_file}.",
+            ],
+            tenant=client.context.domain,
+        )
+
     def handle_export_last_login(
         self, input_file: Path, env: str, connection: str | None
     ) -> None:
         """Handle export last login operation."""
         try:
             client, user_ids = self._setup_auth_and_files(input_file, env)
-
-            # For export operation, treat input as emails directly with validation
-            from ..utils.validators import InputValidator, SecurityValidator
-
-            emails = []
-            for line in user_ids:
-                sanitized_line = SecurityValidator.sanitize_user_input(line)
-                if sanitized_line:
-                    # Validate email format if it looks like an email
-                    if looks_like_email(sanitized_line):
-                        email_result = InputValidator.validate_email_comprehensive(
-                            sanitized_line
-                        )
-                        if email_result.is_valid:
-                            emails.append(sanitized_line)
-                            # Show warnings if any
-                            if email_result.warnings:
-                                for warning in email_result.warnings:
-                                    click.echo(
-                                        f"{YELLOW}Email validation warning for {sanitized_line}: {warning}{RESET}"
-                                    )
-                        else:
-                            click.echo(
-                                f"{RED}Invalid email skipped: {sanitized_line} - {email_result.error_message}{RESET}"
-                            )
-                    else:
-                        # Treat as user ID or other identifier
-                        emails.append(sanitized_line)
-
+            emails = self._valid_export_lines(user_ids)
             if not emails:
                 click.echo("No valid emails found to export.")
                 return
 
-            # Setup export parameters
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             output_file = f"users_last_login_{timestamp}.csv"
+            if not self._confirm_export(
+                env,
+                client,
+                f"Export last login data for {count_of(len(emails), 'user')}",
+                output_file,
+            ):
+                return
 
             batch_size, estimated_time = self._calculate_export_parameters(len(emails))
 
@@ -426,38 +497,21 @@ class OperationHandler:
         """Handle fetch emails operation."""
         try:
             client, user_ids = self._setup_auth_and_files(input_file, env)
-
-            # For fetch emails operation, treat input as user IDs with validation
-            from ..utils.validators import InputValidator, SecurityValidator
-
-            validated_user_ids = []
-            for line in user_ids:
-                sanitized_line = SecurityValidator.sanitize_user_input(line)
-                if sanitized_line:
-                    # Validate user ID format
-                    user_id_result = InputValidator.validate_auth0_user_id_enhanced(
-                        sanitized_line
-                    )
-                    if user_id_result.is_valid:
-                        validated_user_ids.append(sanitized_line)
-                        # Show warnings if any
-                        if user_id_result.warnings:
-                            for warning in user_id_result.warnings:
-                                click.echo(
-                                    f"{YELLOW}User ID validation warning for {sanitized_line}: {warning}{RESET}"
-                                )
-                    else:
-                        click.echo(
-                            f"{RED}Invalid user ID skipped: {sanitized_line} - {user_id_result.error_message}{RESET}"
-                        )
-
+            validated_user_ids = self._valid_user_id_lines(user_ids)
             if not validated_user_ids:
                 click.echo("No valid user IDs found to process.")
                 return
 
-            # Setup export parameters
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             output_file = f"user_emails_{timestamp}.csv"
+            if not self._confirm_export(
+                env,
+                client,
+                f"Fetch email addresses for "
+                f"{count_of(len(validated_user_ids), 'user ID')}",
+                output_file,
+            ):
+                return
 
             click.echo(
                 f"\n{CYAN}Fetching emails for {len(validated_user_ids)} user IDs...{RESET}"
@@ -512,11 +566,10 @@ class OperationHandler:
                 self._handle_dry_run_preview(user_ids, client, operation, options)
                 return
 
-            # Request confirmation for production environment
-            if env == "prod" and not self._confirm_production_operation(
-                operation, total_users, options
+            # Any env but dev uses prod credentials, so it gets the prod prompt
+            if env != "dev" and not self._confirm_production_operation(
+                operation, total_users, options, tenant=client.context.domain
             ):
-                click.echo("Operation cancelled by user.")
                 return
 
             click.echo(f"\n{CYAN}{operation_display}...{RESET}")
@@ -573,23 +626,10 @@ class OperationHandler:
                 return
 
             if dry_run:
-                # Run dry-run preview for social unlink
                 self._handle_social_dry_run_preview(social_ids, client, env)
                 return
 
-            # Use checkpoint-enabled operation
-            config = CheckpointOperationConfig(
-                client=client,
-                env=env,
-            )
-
-            checkpoint_id = find_users_by_social_media_ids_with_checkpoints(
-                social_ids=social_ids, config=config, auto_delete=True
-            )
-
-            if checkpoint_id:
-                click.echo(f"\n{YELLOW}Operation was interrupted. Resume with:{RESET}")
-                click.echo(f"  deletepy checkpoint resume {checkpoint_id}")
+            self._run_social_unlink(social_ids, client, env)
 
         except KeyboardInterrupt:
             click.echo(f"\n{YELLOW}Social media ID search interrupted by user.{RESET}")
@@ -634,18 +674,13 @@ class OperationHandler:
             return
 
         if result.success_count == 0:
-            click.echo(
-                f"\n{YELLOW}No users would be processed. Operation cancelled.{RESET}"
-            )
+            click.echo(f"\n{YELLOW}No users would be processed. Nothing to run.{RESET}")
             return
 
         click.echo(f"\n{GREEN}Preview completed successfully!{RESET}")
         # The real run processes every input line, including ones the preview
         # could not resolve, so the prompt discloses the full count.
-        if not self._confirm_after_preview(
-            client.context.env, operation, len(user_ids), options
-        ):
-            click.echo("Operation cancelled by user.")
+        if not self._confirm_after_preview(client, operation, len(user_ids), options):
             return
 
         click.echo(f"\n{CYAN}Proceeding with actual {operation} operation...{RESET}")
@@ -654,54 +689,51 @@ class OperationHandler:
     def _handle_social_dry_run_preview(
         self, social_ids: list[str], client: Auth0Client, env: str
     ) -> None:
-        """Handle dry-run preview for social unlink operations."""
+        """Preview a social unlink, then offer to run it for real."""
         try:
             results = preview_social_unlink_operations(
                 social_ids, client, show_details=True
             )
-
-            total_operations = (
-                results["users_to_delete"] + results["identities_to_unlink"]
-            )
-
-            # Ask for confirmation to proceed with actual operation
-            if total_operations > 0:
-                click.echo(f"\n{GREEN}Preview completed successfully!{RESET}")
-                if confirm_action(
-                    f"Do you want to proceed with the social unlink operation on {total_operations} items?",
-                    default=False,
-                ):
-                    click.echo(
-                        f"\n{CYAN}Proceeding with actual social unlink operation...{RESET}"
-                    )
-                    # Execute the actual operation with checkpoints
-                    config = CheckpointOperationConfig(
-                        client=client,
-                        env=env,
-                    )
-
-                    checkpoint_id = find_users_by_social_media_ids_with_checkpoints(
-                        social_ids=social_ids, config=config, auto_delete=True
-                    )
-
-                    if checkpoint_id:
-                        click.echo(
-                            f"\n{YELLOW}Operation was interrupted. Resume with:{RESET}"
-                        )
-                        click.echo(f"  deletepy checkpoint resume {checkpoint_id}")
-                else:
-                    click.echo("Operation cancelled by user.")
-            else:
-                click.echo(
-                    f"\n{YELLOW}No operations would be performed. Operation cancelled.{RESET}"
-                )
-
         except Exception as e:
             click.echo(f"{RED}Error during dry-run preview: {e}{RESET}", err=True)
+            return
+
+        affected = results["users_to_delete"] + results["identities_to_unlink"]
+        if affected == 0:
+            click.echo(f"\n{YELLOW}No users would be changed. Nothing to run.{RESET}")
+            return
+
+        click.echo(f"\n{GREEN}Preview completed successfully!{RESET}")
+        question = f"Run the real unlink for {count_of(affected, 'user')} now?"
+        if env != "dev":
+            # The real run looks the users up again and asks for the typed
+            # word with the exact counts, right before it changes anything.
+            question += (
+                " The users are looked up again, then you type 'unlink' to confirm."
+            )
+        if confirm_action(question):
+            self._run_social_unlink(social_ids, client, env)
+
+    def _run_social_unlink(
+        self, social_ids: list[str], client: Auth0Client, env: str
+    ) -> None:
+        """Run the real social unlink with checkpoints.
+
+        In production it asks for confirmation itself, once the lookups have
+        found what will change.
+        """
+        click.echo(f"\n{CYAN}Looking up users for the social unlink...{RESET}")
+        config = CheckpointOperationConfig(client=client, env=env)
+        checkpoint_id = find_users_by_social_media_ids_with_checkpoints(
+            social_ids=social_ids, config=config, auto_delete=True
+        )
+        if checkpoint_id:
+            click.echo(f"\n{YELLOW}Operation was interrupted. Resume with:{RESET}")
+            click.echo(f"  deletepy checkpoint resume {checkpoint_id}")
 
     def _confirm_after_preview(
         self,
-        env: str,
+        client: Auth0Client,
         operation: str,
         user_count: int,
         options: UserOperationOptions,
@@ -713,12 +745,13 @@ class OperationHandler:
         gets the y/N prompt, because every other environment gets prod
         credentials.
         """
-        if env == "dev":
+        if client.context.env == "dev":
             return confirm_action(
-                f"Do you want to proceed with {operation} operation on {user_count} users?",
-                default=False,
+                f"Run the real {operation} for {count_of(user_count, 'user')} now?"
             )
-        return self._confirm_production_operation(operation, user_count, options)
+        return self._confirm_production_operation(
+            operation, user_count, options, tenant=client.context.domain
+        )
 
     def _execute_actual_operation(
         self,
@@ -924,7 +957,6 @@ class OperationHandler:
         is_batch_user_operation = checkpoint.operation_type in _BATCH_OPERATION_NAMES
         if env == "prod" and is_batch_user_operation:
             if not self._confirm_resume_in_prod(checkpoint):
-                click.echo("Operation cancelled by user.")
                 return False
         return True
 
@@ -1139,7 +1171,10 @@ class OperationHandler:
             force_otp=params.get("force_otp", False),
         )
         return self._confirm_production_operation(
-            operation, len(checkpoint.remaining_items), options
+            operation,
+            len(checkpoint.remaining_items),
+            options,
+            tenant=self._tenant_for_env(checkpoint.config.environment),
         )
 
     def _clean_all_checkpoints(self, manager: CheckpointManager, dry_run: bool) -> None:
@@ -1161,8 +1196,9 @@ class OperationHandler:
             manager.display_checkpoints(checkpoints)
             return
 
-        if not confirm_action(f"delete ALL {len(checkpoints)} checkpoints"):
-            click.echo(f"{YELLOW}Cleanup cancelled.{RESET}")
+        if not confirm_action(
+            f"Delete all {count_of(len(checkpoints), 'checkpoint')}?"
+        ):
             return
 
         # Delete all checkpoints
@@ -1283,8 +1319,7 @@ class OperationHandler:
             # Confirm deletion unless --confirm flag is used
             if not confirm:
                 manager.display_checkpoint_details(checkpoint)
-                if not confirm_action(f"delete checkpoint {checkpoint_id}"):
-                    click.echo(f"{YELLOW}Deletion cancelled.{RESET}")
+                if not confirm_action(f"Delete checkpoint {checkpoint_id}?"):
                     return
 
             # Delete the checkpoint

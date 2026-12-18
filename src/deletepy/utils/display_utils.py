@@ -13,7 +13,7 @@ import os
 import signal
 import sys
 import threading
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from types import FrameType
 from typing import Protocol
@@ -308,28 +308,158 @@ def live_progress(
 # =============================================================================
 # User Confirmation
 # =============================================================================
+#
+# Every prompt reads its answer through _read_answer, so all prompts behave
+# the same: Ctrl-C or a closed input (Ctrl-D, a pipe that ended) cancels
+# instead of crashing, and every refusal ends with the same "Cancelled." line.
+# Production work shows one summary layout (confirm_in_production). Anything
+# that changes users there needs a typed word, not a single keypress.
+
+_MAX_ATTEMPTS = 3
+
+# Production prompt per batch user operation: the word to type, the summary
+# (formatted with the user count) and what happens to each user.
+_PRODUCTION_OPERATIONS: dict[str, tuple[str, str, tuple[str, ...]]] = {
+    "block": (
+        "block",
+        "Block {users}",
+        (
+            "Blocked users can't log in. You can unblock them later.",
+            "Their sessions and application grants are revoked. "
+            "That part cannot be undone.",
+        ),
+    ),
+    "delete": (
+        "delete",
+        "Delete {users}",
+        (
+            "Each user is removed from Auth0 with all their data.",
+            "This cannot be undone.",
+        ),
+    ),
+    "revoke-grants-only": (
+        "revoke",
+        "Revoke sessions and grants for {users}",
+        (
+            "Each user is logged out everywhere, and apps can no longer "
+            "refresh their tokens.",
+            "Users can still log in again.",
+        ),
+    ),
+}
 
 
-def confirm_action(message: str, default: bool = False) -> bool:
-    """Ask user for confirmation.
+def count_of(count: int, noun: str) -> str:
+    """Format a count with a singular or plural noun: "1 user", "3 users"."""
+    return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
 
-    Args:
-        message: Message to display
-        default: Default answer if user just presses Enter
+
+def _read_answer(prompt: str) -> str | None:
+    """Show a prompt and read one line.
 
     Returns:
-        bool: True if confirmed, False otherwise
+        str | None: The sanitized answer without surrounding spaces, or None
+        if the input was closed or the user pressed Ctrl-C
     """
-    default_str = "Y/n" if default else "y/N"
     from .validators import SecurityValidator
 
-    raw_response = input(f"{message} ({default_str}): ")
-    response = SecurityValidator.sanitize_user_input(raw_response).lower()
+    # Flush both streams so log lines don't land in the middle of the prompt
+    sys.stdout.flush()
+    sys.stderr.flush()
+    try:
+        raw_answer = input(prompt)
+    except (EOFError, KeyboardInterrupt):
+        print()  # end the prompt line
+        return None
+    return SecurityValidator.sanitize_user_input(raw_answer).strip()
 
-    if not response:
-        return default
 
-    return response in ["y", "yes", "true", "1"]
+def _cancel(reason: str | None = None) -> bool:
+    """Print why a prompt was refused, then "Cancelled.". Always returns False."""
+    if reason:
+        print(f"{YELLOW}{reason}{RESET}")
+    print("Cancelled.")
+    return False
+
+
+def confirm_action(question: str, default: bool = False) -> bool:
+    """Ask a yes/no question.
+
+    Accepts y, yes, n and no in any case. An empty answer picks the default.
+    Anything else asks again, up to three times. Ctrl-C or a closed input
+    always means no.
+
+    Args:
+        question: The question, e.g. "Delete checkpoint abc?"
+        default: The answer for an empty reply
+
+    Returns:
+        bool: True if the user said yes
+    """
+    hint = "Y/n" if default else "y/N"
+    for _ in range(_MAX_ATTEMPTS):
+        answer = _read_answer(f"{question} [{hint}]: ")
+        if answer is None:
+            return _cancel()
+        answer = answer.lower()
+        if answer in ("y", "yes") or (not answer and default):
+            return True
+        if answer in ("n", "no") or not answer:
+            return _cancel()
+        print("Please answer y or n.")
+    return _cancel("No clear answer.")
+
+
+def confirm_by_typing(word: str) -> bool:
+    """Ask the user to type a word to go ahead.
+
+    Use it for work that is hard to undo. There is no second try: a wrong
+    word cancels, so a habit of typing "y" can't approve the change.
+
+    Args:
+        word: The word to type (compared without case)
+
+    Returns:
+        bool: True if the user typed the word
+    """
+    answer = _read_answer(f"Type '{word}' to continue, or press Enter to cancel: ")
+    if answer is None or not answer:
+        return _cancel()
+    if answer.lower() == word.lower():
+        return True
+    return _cancel(f"You typed '{answer}', not '{word}'.")
+
+
+def confirm_in_production(
+    summary: str,
+    details: Sequence[str] = (),
+    *,
+    tenant: str | None,
+    confirm_word: str | None = None,
+    warnings: Sequence[str] = (),
+) -> bool:
+    """Show what is about to happen in production, then ask to confirm.
+
+    Args:
+        summary: One line saying what happens, e.g. "Delete 3 users"
+        details: Facts the user should know, one per line
+        tenant: Auth0 domain the run will use, or None if unknown
+        confirm_word: Word the user must type. Use it for anything that
+            changes users. Without it, a y/N question is asked.
+        warnings: Extra effects to point out, such as enabled flags
+
+    Returns:
+        bool: True if the user confirmed
+    """
+    print(f"\n{RED}PRODUCTION{RESET} (tenant: {tenant or 'unknown'})")
+    print(summary)
+    for line in details:
+        print(f"  - {line}")
+    for warning in warnings:
+        print(f"  {YELLOW}! {warning}{RESET}")
+    if confirm_word:
+        return confirm_by_typing(confirm_word)
+    return confirm_action("Continue?")
 
 
 def confirm_production_operation(
@@ -337,17 +467,55 @@ def confirm_production_operation(
     total_users: int,
     rotate_password: bool = False,
     force_otp: bool = False,
+    *,
+    tenant: str | None = None,
 ) -> bool:
-    """Confirm operation in production environment.
+    """Confirm a batch user operation (block, delete, revoke-grants-only) in prod.
 
     Args:
         operation: The operation to be performed
         total_users: Total number of users to be processed
         rotate_password: Whether password rotation is enabled
         force_otp: Whether the requiresAdditionalVerification flag will be set
+        tenant: Auth0 domain the run will use, shown in the summary
 
     Returns:
         bool: True if confirmed, False otherwise
+
+    Raises:
+        ValueError, TypeError: If the operation or user count is not valid
+    """
+    sanitized_operation = _validated_operation(operation, total_users)
+    word, summary, details = _PRODUCTION_OPERATIONS.get(
+        sanitized_operation,
+        (
+            sanitized_operation,
+            f"Run {sanitized_operation} on {{users}}",
+            ("This changes user data in production.",),
+        ),
+    )
+    warnings = []
+    if rotate_password:
+        warnings.append(
+            "--rotate-password: each user gets a new random password, so their "
+            "current password stops working."
+        )
+    if force_otp:
+        warnings.append(
+            "--force-otp: sets app_metadata.requiresAdditionalVerification=true "
+            "on each user."
+        )
+    return confirm_in_production(
+        summary.format(users=count_of(total_users, "user")),
+        details,
+        tenant=tenant,
+        confirm_word=word,
+        warnings=warnings,
+    )
+
+
+def _validated_operation(operation: str, total_users: int) -> str:
+    """Check the production prompt arguments and return the sanitized operation.
 
     Raises:
         ValueError: If operation is empty or total_users is not positive
@@ -355,7 +523,6 @@ def confirm_production_operation(
     """
     if not isinstance(operation, str):
         raise TypeError(f"Operation must be a string, got {type(operation).__name__}")
-
     if not isinstance(total_users, int):
         raise TypeError(
             f"Total users must be an integer, got {type(total_users).__name__}"
@@ -363,64 +530,35 @@ def confirm_production_operation(
 
     from .validators import SecurityValidator
 
-    if not operation:
-        raise ValueError("Operation cannot be empty")
-
-    # Sanitize the operation input
     sanitized_operation = SecurityValidator.sanitize_user_input(operation)
     if not sanitized_operation:
-        raise ValueError("Operation contains invalid characters")
-
+        raise ValueError("Operation cannot be empty or contain invalid characters")
     if total_users <= 0:
         raise ValueError(f"Total users must be a positive integer, got {total_users}")
+    return sanitized_operation
 
-    operation_details = {
-        "block": {
-            "action": "blocking",
-            "consequence": "This will prevent users from logging in and revoke all their active sessions and application grants.",
-        },
-        "delete": {
-            "action": "deleting",
-            "consequence": "This will permanently remove users from Auth0, including all their data, sessions, and application grants.",
-        },
-        "revoke-grants-only": {
-            "action": "revoking grants for",
-            "consequence": "This will invalidate all refresh tokens and prevent applications from obtaining new access tokens for these users.",
-        },
-        "unlink-social-ids": {
-            "action": "processing social media identities for",
-            "consequence": "This will delete users with single social identities and unlink social identities from users with multiple identities.",
-        },
-    }.get(
-        operation,
-        {
-            "action": "processing",
-            "consequence": "This operation will affect user data in the production environment.",
-        },
-    )
 
-    print(
-        f"\nYou are about to perform {operation_details['action']} {total_users} users in PRODUCTION environment."
-    )
-    print(f"Consequence: {operation_details['consequence']}")
+def choose_option(question: str, choices: Sequence[str]) -> str | None:
+    """Ask the user to type one of a few words.
 
-    if rotate_password:
-        print(
-            f"{YELLOW}WARNING: Password rotation is enabled. This will invalidate current user credentials.{RESET}"
-        )
+    Anything not in the list asks again, up to three times.
 
-    if force_otp:
-        print(
-            f"{YELLOW}WARNING: --force-otp is enabled. This will set "
-            f"app_metadata.requiresAdditionalVerification=true on each user.{RESET}"
-        )
+    Args:
+        question: The question, ending with how to answer
+        choices: Accepted answers, in lower case
 
-    print("This action cannot be undone.")
-    from .validators import SecurityValidator
-
-    raw_response = input("Are you sure you want to proceed? (yes/no): ")
-    response = SecurityValidator.sanitize_user_input(raw_response).lower()
-    return response == "yes"
+    Returns:
+        str | None: The chosen word in lower case, or None if the user pressed
+        Enter, pressed Ctrl-C, closed the input or gave no valid answer
+    """
+    for _ in range(_MAX_ATTEMPTS):
+        answer = _read_answer(f"{question} ")
+        if not answer:
+            return None
+        if answer.lower() in choices:
+            return answer.lower()
+        print(f"Please type one of: {', '.join(choices)}.")
+    return None
 
 
 # =============================================================================
@@ -442,8 +580,12 @@ __all__ = [
     # Progress display
     "live_progress",
     # User confirmation
+    "choose_option",
     "confirm_action",
+    "confirm_by_typing",
+    "confirm_in_production",
     "confirm_production_operation",
+    "count_of",
     # Re-exported from output module
     "print_error",
     "print_info",

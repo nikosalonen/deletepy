@@ -88,6 +88,11 @@ class TestAuth0Context:
         )
         assert context.env == "dev"
 
+    def test_domain_drops_the_scheme(self):
+        """The domain is what confirmation prompts show as the tenant."""
+        context = Auth0Context(token="t", base_url="https://acme.eu.auth0.com")
+        assert context.domain == "acme.eu.auth0.com"
+
 
 class TestAuth0ClientInit:
     """Tests for Auth0Client initialization."""

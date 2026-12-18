@@ -1,8 +1,12 @@
 import csv
 import os
 import tempfile
+from unittest.mock import patch
+
+import pytest
 
 from src.deletepy.utils.csv_utils import (
+    _handle_conversion,
     clean_identifier,
     extract_identifiers_from_csv,
     find_best_column,
@@ -206,3 +210,31 @@ class TestWriteIdentifiersToFile:
                 assert content == ""
         finally:
             os.unlink(temp_path)
+
+
+class TestEnvironmentQuestion:
+    """Without an env, the user is asked whether to fetch data from Auth0."""
+
+    @pytest.mark.parametrize("answers", [[""], EOFError, KeyboardInterrupt])
+    def test_skipping_keeps_the_original_identifiers(self, answers):
+        with (
+            patch("builtins.input", side_effect=answers),
+            patch("src.deletepy.utils.csv_utils._convert_to_output_type") as convert,
+        ):
+            result = _handle_conversion(["auth0|1"], "email", env=None)
+
+        assert result == ["auth0|1"]
+        convert.assert_not_called()
+
+    def test_choosing_an_environment_fetches_from_it(self):
+        with (
+            patch("builtins.input", return_value="PROD"),
+            patch(
+                "src.deletepy.utils.csv_utils._convert_to_output_type",
+                return_value=["a@example.com"],
+            ) as convert,
+        ):
+            result = _handle_conversion(["auth0|1"], "email", env=None)
+
+        assert result == ["a@example.com"]
+        convert.assert_called_once_with(["auth0|1"], "email", "prod")

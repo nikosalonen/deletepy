@@ -2,7 +2,9 @@
 
 from unittest.mock import patch
 
-from src.deletepy.core.auth0_client import APIResponse
+import pytest
+
+from src.deletepy.core.auth0_client import APIResponse, Auth0Context
 from src.deletepy.operations.batch_ops import (
     _delete_orphaned_user_if_empty,
     _determine_user_category,
@@ -581,3 +583,65 @@ def test_unlink_uses_provider_for_renamed_social_connection(
         "facebook|main", "google-oauth2", "123", mock_client
     )
     assert targets == [("google-oauth2", "123")]
+
+
+def _record(user_id: str) -> dict[str, str]:
+    return {
+        "user_id": user_id,
+        "email": "",
+        "social_id": "123",
+        "matching_provider": "google-oauth2",
+        "reason": "",
+    }
+
+
+@pytest.mark.parametrize("env", ["prod", "production"])
+def test_unlink_outside_dev_needs_the_typed_word(mock_client, env):
+    """Any env but dev uses prod credentials, so it gets the prod prompt."""
+    mock_client.context = Auth0Context("t", "https://acme.eu.auth0.com", env)
+    with (
+        patch(
+            "src.deletepy.operations.batch_ops.confirm_in_production",
+            return_value=False,
+        ) as mock_confirm,
+        patch("src.deletepy.operations.batch_ops._handle_user_deletions") as mock_del,
+        patch(
+            "src.deletepy.operations.batch_ops._handle_identity_unlinking"
+        ) as mock_unlink,
+    ):
+        _handle_auto_delete_operations(
+            [_record("google-oauth2|1"), _record("google-oauth2|2")],
+            [_record("auth0|3")],
+            mock_client,
+            env,
+        )
+
+    mock_confirm.assert_called_once()
+    details = " ".join(mock_confirm.call_args.args[1])
+    assert "Delete 2 users" in details
+    assert "Unlink the social identity from 1 user" in details
+    assert mock_confirm.call_args.kwargs["tenant"] == "acme.eu.auth0.com"
+    assert mock_confirm.call_args.kwargs["confirm_word"] == "unlink"
+    mock_del.assert_not_called()
+    mock_unlink.assert_not_called()
+
+
+def test_unlink_in_dev_runs_without_a_prompt(mock_client):
+    with (
+        patch(
+            "src.deletepy.operations.batch_ops.confirm_in_production"
+        ) as mock_confirm,
+        patch(
+            "src.deletepy.operations.batch_ops._handle_user_deletions",
+            return_value={"deleted_count": 1, "failed_deletions": 0},
+        ) as mock_del,
+        patch(
+            "src.deletepy.operations.batch_ops._handle_identity_unlinking",
+            return_value={},
+        ),
+        patch("src.deletepy.operations.batch_ops._print_operations_summary"),
+    ):
+        _handle_auto_delete_operations([_record("google-oauth2|1")], [], mock_client)
+
+    mock_confirm.assert_not_called()
+    mock_del.assert_called_once()

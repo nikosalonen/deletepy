@@ -3,7 +3,7 @@
 import os
 import tempfile
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 import pytest
 from click.testing import CliRunner
@@ -310,7 +310,7 @@ class TestOperationHandler:
         result = handler._confirm_production_operation("delete", 10)
 
         assert result is True
-        mock_confirm.assert_called_once_with("delete", 10, False, False)
+        mock_confirm.assert_called_once_with("delete", 10, False, False, tenant=None)
 
     @patch("src.deletepy.utils.display_utils.confirm_production_operation")
     def test_confirm_production_operation_unpacks_options_in_order(self, mock_confirm):
@@ -323,7 +323,7 @@ class TestOperationHandler:
         )
 
         assert result is True
-        mock_confirm.assert_called_once_with("block", 10, False, True)
+        mock_confirm.assert_called_once_with("block", 10, False, True, tenant=None)
 
     @patch("src.deletepy.cli.commands.get_user_email")
     def test_fetch_user_emails(self, mock_get_email):
@@ -736,7 +736,9 @@ class TestProdConfirmationGaps:
             ["auth0|1", "auth0|2", "auth0|3"], client, "block", options
         )
 
-        mock_prod_confirm.assert_called_once_with("block", 3, False, True)
+        mock_prod_confirm.assert_called_once_with(
+            "block", 3, False, True, tenant=client.context.domain
+        )
         mock_confirm_action.assert_not_called()
         mock_batch.assert_not_called()
 
@@ -760,7 +762,9 @@ class TestProdConfirmationGaps:
             ["auth0|1", "auth0|2", "auth0|3"], client, "delete", None
         )
 
-        mock_prod_confirm.assert_called_once_with("delete", 3, False, False)
+        mock_prod_confirm.assert_called_once_with(
+            "delete", 3, False, False, tenant=client.context.domain
+        )
 
     @patch("src.deletepy.cli.commands.confirm_action")
     @patch("src.deletepy.utils.display_utils.confirm_production_operation")
@@ -872,7 +876,7 @@ class TestProdConfirmationGaps:
         manager, mock_client = self._resume(self._batch_checkpoint("prod"))
 
         # The persisted modifiers are the ones disclosed.
-        mock_prod_confirm.assert_called_once_with("block", 2, True, False)
+        mock_prod_confirm.assert_called_once_with("block", 2, True, False, tenant=ANY)
         # A declined resume leaves the failed checkpoint as it was.
         manager.reactivate_checkpoint.assert_not_called()
         mock_client.assert_not_called()
@@ -932,7 +936,7 @@ class TestProdConfirmationGaps:
 
         self._resume(checkpoint)
 
-        mock_prod_confirm.assert_called_once_with("block", 2, False, False)
+        mock_prod_confirm.assert_called_once_with("block", 2, False, False, tenant=ANY)
 
     @patch("src.deletepy.utils.display_utils.confirm_production_operation")
     @patch(
@@ -947,7 +951,200 @@ class TestProdConfirmationGaps:
 
         self._resume(self._batch_checkpoint("prod", {"operation": "delete"}))
 
-        mock_prod_confirm.assert_called_once_with("delete", 2, False, False)
+        mock_prod_confirm.assert_called_once_with("delete", 2, False, False, tenant=ANY)
+
+    @patch(
+        "src.deletepy.cli.commands.get_env_config",
+        return_value={"domain": "acme.eu.auth0.com"},
+    )
+    @patch("src.deletepy.utils.display_utils.confirm_production_operation")
+    @patch(
+        "src.deletepy.cli.commands.batch_user_operations_with_checkpoints",
+        return_value=None,
+    )
+    def test_resume_prompt_names_the_tenant(
+        self, mock_batch, mock_prod_confirm, _mock_config
+    ):
+        # No client exists yet when resume asks, so the tenant comes from config.
+        mock_prod_confirm.return_value = False
+
+        self._resume(self._batch_checkpoint("prod"))
+
+        assert mock_prod_confirm.call_args.kwargs["tenant"] == "acme.eu.auth0.com"
+
+
+def _prod_client():
+    from src.deletepy.core.auth0_client import Auth0Context
+
+    client = MagicMock()
+    client.context = Auth0Context("t", "https://acme.eu.auth0.com", "prod")
+    return client
+
+
+class TestUnifiedPrompts:
+    """Every prompt uses the shared helpers and says "Cancelled." once."""
+
+    def test_declined_prod_user_operation_says_cancelled_once(self, tmp_path, capsys):
+        handler = OperationHandler()
+        with (
+            patch.object(
+                handler,
+                "_setup_auth_and_files",
+                return_value=(_prod_client(), ["auth0|1", "auth0|2"]),
+            ),
+            patch("builtins.input", return_value="yes"),
+            patch(
+                "src.deletepy.cli.commands.batch_user_operations_with_checkpoints"
+            ) as mock_batch,
+        ):
+            handler.handle_user_operations(tmp_path / "ids.txt", "prod", "delete")
+
+        out = capsys.readouterr().out
+        mock_batch.assert_not_called()
+        assert "Delete 2 users" in out
+        assert "acme.eu.auth0.com" in out
+        assert out.count("Cancelled") == 1
+
+    @pytest.mark.parametrize(
+        ("handle", "lines", "summary", "runner"),
+        [
+            (
+                "handle_export_last_login",
+                ["a@example.com", "b@example.com"],
+                "Export last login data for 2 users",
+                "export_users_last_login_to_csv_with_checkpoints",
+            ),
+            (
+                "handle_fetch_emails",
+                ["auth0|1", "auth0|2"],
+                "Fetch email addresses for 2 user IDs",
+                "fetch_emails_with_checkpoints",
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("confirmed", [True, False])
+    def test_prod_export_shows_count_and_tenant(
+        self, tmp_path, handle, lines, summary, runner, confirmed
+    ):
+        handler = OperationHandler()
+        args = (tmp_path / "in.txt", "prod")
+        if handle == "handle_export_last_login":
+            args = (*args, None)
+        with (
+            patch.object(
+                handler, "_setup_auth_and_files", return_value=(_prod_client(), lines)
+            ),
+            patch(
+                "src.deletepy.cli.commands.confirm_in_production",
+                return_value=confirmed,
+            ) as mock_confirm,
+            patch(
+                f"src.deletepy.operations.export_ops.{runner}", return_value=None
+            ) as mock_run,
+            patch(f"src.deletepy.cli.commands.{runner}", mock_run, create=True),
+        ):
+            getattr(handler, handle)(*args)
+
+        mock_confirm.assert_called_once()
+        assert summary in mock_confirm.call_args.args[0]
+        assert mock_confirm.call_args.kwargs["tenant"] == "acme.eu.auth0.com"
+        assert not mock_confirm.call_args.kwargs.get("confirm_word")
+        assert mock_run.called is confirmed
+
+    def test_dev_export_does_not_prompt(self, tmp_path):
+        handler = OperationHandler()
+        client = MagicMock()
+        client.context.env = "dev"
+        with (
+            patch.object(
+                handler, "_setup_auth_and_files", return_value=(client, ["a@x.com"])
+            ),
+            patch("src.deletepy.cli.commands.confirm_in_production") as mock_confirm,
+            patch(
+                "src.deletepy.cli.commands.export_users_last_login_to_csv_with_checkpoints",
+                return_value=None,
+            ),
+        ):
+            handler.handle_export_last_login(tmp_path / "in.txt", "dev", None)
+
+        mock_confirm.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            ["export-last-login"],
+            ["fetch-emails"],
+            ["unlink-social-ids"],
+        ],
+    )
+    @patch("src.deletepy.cli.main.OperationHandler")
+    def test_prod_commands_do_not_ask_before_reading_the_input(
+        self, mock_handler_class, command, tmp_path
+    ):
+        # The handler asks once it knows the counts; an early generic
+        # question would be a second prompt.
+        input_file = tmp_path / "in.txt"
+        input_file.write_text("x\n")
+
+        result = CliRunner().invoke(cli, [*command, str(input_file), "prod"])
+
+        assert result.exit_code == 0, result.output
+        handler = mock_handler_class.return_value
+        assert any(c for c in handler.mock_calls)
+
+    @pytest.mark.parametrize(
+        ("env", "mentions_typed"), [("dev", False), ("prod", True)]
+    )
+    @patch("src.deletepy.cli.commands.find_users_by_social_media_ids_with_checkpoints")
+    @patch("src.deletepy.cli.commands.preview_social_unlink_operations")
+    def test_social_dry_run_asks_one_question(
+        self, mock_preview, mock_run, env, mentions_typed
+    ):
+        mock_preview.return_value = {"users_to_delete": 1, "identities_to_unlink": 2}
+        mock_run.return_value = None
+        with patch(
+            "src.deletepy.cli.commands.confirm_action", return_value=True
+        ) as mock_confirm:
+            OperationHandler()._handle_social_dry_run_preview(["1"], MagicMock(), env)
+
+        question = mock_confirm.call_args.args[0]
+        assert question.startswith("Run the real unlink for 3 users now?")
+        assert ("type 'unlink'" in question) is mentions_typed
+        mock_run.assert_called_once()
+
+    @patch(
+        "src.deletepy.cli.commands.find_users_by_social_media_ids_with_checkpoints",
+        side_effect=RuntimeError("API down"),
+    )
+    @patch("src.deletepy.cli.commands.confirm_action", return_value=True)
+    @patch("src.deletepy.cli.commands.preview_social_unlink_operations")
+    def test_social_real_run_failure_is_not_a_preview_error(
+        self, mock_preview, _mock_confirm, _mock_run
+    ):
+        """After the user says yes, a failure must fail the command."""
+        mock_preview.return_value = {"users_to_delete": 1, "identities_to_unlink": 0}
+
+        with pytest.raises(RuntimeError, match="API down"):
+            OperationHandler()._handle_social_dry_run_preview(["1"], MagicMock(), "dev")
+
+    def test_checkpoint_questions_are_questions(self):
+        handler = OperationHandler()
+        checkpoint = MagicMock()
+        with (
+            patch("src.deletepy.cli.commands.CheckpointManager") as manager_cls,
+            patch(
+                "src.deletepy.cli.commands.confirm_action", return_value=False
+            ) as mock_confirm,
+        ):
+            manager = manager_cls.return_value
+            manager.load_checkpoint.return_value = checkpoint
+            manager.list_checkpoints.return_value = [checkpoint, checkpoint]
+            handler.handle_delete_checkpoint("cp-1", confirm=False)
+            handler._clean_all_checkpoints(manager, dry_run=False)
+
+        questions = [c.args[0] for c in mock_confirm.call_args_list]
+        assert questions == ["Delete checkpoint cp-1?", "Delete all 2 checkpoints?"]
+        manager.delete_checkpoint.assert_not_called()
 
 
 class TestStoppedRunExitCode:

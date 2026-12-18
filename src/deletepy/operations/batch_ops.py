@@ -16,7 +16,12 @@ from ..utils.checkpoint_utils import handle_checkpoint_error as _handle_checkpoi
 from ..utils.checkpoint_utils import (
     handle_checkpoint_interruption as _handle_checkpoint_interruption,
 )
-from ..utils.display_utils import live_progress, shutdown_requested
+from ..utils.display_utils import (
+    confirm_in_production,
+    count_of,
+    live_progress,
+    shutdown_requested,
+)
 from ..utils.output import print_error, print_info, print_success, print_warning
 from ..utils.url_utils import secure_url_encode
 from ..utils.validators import SecurityValidator
@@ -392,7 +397,9 @@ def _handle_auto_delete_operations(
         return
 
     if auto_delete:
-        if not _confirm_production_operations(env, total_operations):
+        if env != "dev" and not _confirm_unlink_in_production(
+            client, len(users_to_delete), len(identities_to_unlink)
+        ):
             return
 
         deletion_results = _handle_user_deletions(users_to_delete, client)
@@ -408,32 +415,39 @@ def _handle_auto_delete_operations(
         )
 
 
-def _confirm_production_operations(env: str, total_operations: int) -> bool:
-    """Confirm operations for production environment.
+def _confirm_unlink_in_production(
+    client: Auth0Client, delete_count: int, unlink_count: int
+) -> bool:
+    """Show the exact deletions and unlinks, then ask for the typed word.
+
+    Called after the lookups, so the counts are what will really happen.
 
     Args:
-        env: Environment (dev/prod)
-        total_operations: Total number of operations to perform
+        client: Auth0 API client, used to name the tenant
+        delete_count: Users that will be deleted
+        unlink_count: Users whose social identity will be unlinked
 
     Returns:
-        bool: True if confirmed, False if cancelled
+        bool: True if the user confirmed
     """
-    import sys
-
-    if env == "prod":
-        print_warning(
-            f"This will perform {total_operations} operations in PRODUCTION!",
-            total_operations=total_operations,
-            environment="prod",
+    details = []
+    if delete_count:
+        details.append(
+            f"Delete {count_of(delete_count, 'user')} whose only identity is the "
+            "social one. This cannot be undone."
         )
-        # Flush both streams to ensure clean terminal state before input
-        sys.stdout.flush()
-        sys.stderr.flush()
-        confirm = input("Type 'CONFIRM' to proceed: ")
-        if confirm != "CONFIRM":
-            print_warning("Operations cancelled.", operation="auto_delete")
-            return False
-    return True
+    if unlink_count:
+        details.append(
+            f"Unlink the social identity from {count_of(unlink_count, 'user')}. "
+            "Their accounts stay. If an unlinked identity is left as its own "
+            "account, that account is deleted."
+        )
+    return confirm_in_production(
+        "Unlink social identities",
+        details,
+        tenant=client.context.domain,
+        confirm_word="unlink",
+    )
 
 
 def _handle_user_deletions(

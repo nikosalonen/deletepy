@@ -111,11 +111,6 @@ def check_domains(input_file: str, env: str) -> None:
 @common_options
 def export_last_login(input_file: str, env: str, connection: str | None) -> None:
     """Export user last_login data to CSV."""
-    if env == "prod":
-        click.confirm(
-            "You are about to export user data from production. Continue?",
-            abort=True,
-        )
     handler = OperationHandler()
     handler.handle_export_last_login(Path(input_file), env, connection)
 
@@ -129,11 +124,6 @@ def export_last_login(input_file: str, env: str, connection: str | None) -> None
 @common_options
 def fetch_emails(input_file: str, env: str) -> None:
     """Fetch email addresses for given user IDs and export to CSV."""
-    if env == "prod":
-        click.confirm(
-            "You are about to fetch user emails from production. Continue?",
-            abort=True,
-        )
     handler = OperationHandler()
     handler.handle_fetch_emails(Path(input_file), env)
 
@@ -150,11 +140,6 @@ def fetch_emails(input_file: str, env: str) -> None:
 @common_options
 def unlink_social_ids(input_file: str, env: str, dry_run: bool) -> None:
     """Unlink social identities from Auth0 users and delete detached accounts."""
-    if env == "prod" and not dry_run:
-        click.confirm(
-            "You are about to unlink social identities and delete detached accounts in production. Continue?",
-            abort=True,
-        )
     handler = OperationHandler()
     handler.handle_unlink_social_ids(Path(input_file), env, dry_run)
 

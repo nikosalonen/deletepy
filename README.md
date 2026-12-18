@@ -599,7 +599,7 @@ DeletePy provides sophisticated social identity management:
 - **Detached Social User Deletion**: Separate user accounts that have the unlinked social ID as their primary identity are automatically deleted
 - **Protected Users**: Multi-identity users whose main identity is a database (username and password) account are skipped, and their social identity stays linked. This works whatever the database connection is named. The run lists these users as a warning.
 - **Renamed Connections**: Unlinking uses the identity's provider (e.g. `google-oauth2`), so social connections with custom names work too
-- **Production Safety**: Explicit confirmation required with operation counts
+- **Production Safety**: After the lookups, the run shows how many users will be deleted and unlinked, and you type `unlink` to go ahead
 
 Example workflow:
 
@@ -616,7 +616,7 @@ Example workflow:
 2. Checks each domain against blocklist APIs
 3. Categorizes results: BLOCKED, ALLOWED, UNRESOLVABLE, INVALID, ERROR
 4. Provides summary with counts for each category
-5. For blocked domains, prompts for bulk block/revoke action
+5. Changes no users. To act on blocked domains, run `users block` or `users revoke-grants-only` on those users
 
 ### Data Export (`export-last-login`)
 
@@ -693,11 +693,22 @@ deletepy unlink-social-ids social_ids.txt dev --dry-run
 
 ### Production Safety
 
-- All production operations require explicit confirmation
-- Clear warnings about irreversible actions
-- Separate credential sets prevent accidental cross-environment operations
-- Detailed operation summaries before execution
-- **Dry-run recommended** for all production operations
+Every production prompt looks the same. It names the tenant (Auth0 domain), says what will happen and to how many users, and lists enabled flags such as `--rotate-password`:
+
+```text
+PRODUCTION (tenant: your-tenant.eu.auth0.com)
+Delete 120 users
+  - Each user is removed from Auth0 with all their data.
+  - This cannot be undone.
+Type 'delete' to continue, or press Enter to cancel:
+```
+
+- **Changes need a typed word**: `block`, `delete`, `revoke` (for `revoke-grants-only`) or `unlink`. Any other answer cancels, so a quick `y` or `yes` can't approve a production change. The same prompt appears after a `--dry-run` preview and when you resume a production checkpoint.
+- **Exports ask y/N**: `export-last-login` and `fetch-emails` don't change users, so in production they show the summary and ask a yes/no question.
+- **One prompt per run**: `unlink-social-ids` asks once, after the lookups, with the exact number of deletions and unlinks.
+- **Safe to back out**: Ctrl-C, Ctrl-D or a closed input at any prompt cancels cleanly. Unclear answers to y/N questions are asked again.
+- Separate credential sets prevent accidental cross-environment operations.
+- **Dry-run recommended** for all production operations.
 
 ## API Permissions
 

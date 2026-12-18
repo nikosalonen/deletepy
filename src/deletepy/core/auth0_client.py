@@ -68,6 +68,11 @@ class Auth0Context:
     base_url: str
     env: str = "dev"
 
+    @property
+    def domain(self) -> str:
+        """Auth0 domain without the scheme, e.g. "your-tenant.auth0.com"."""
+        return self.base_url.removeprefix("https://")
+
 
 class Auth0Client:
     """Unified client for Auth0 Management API operations.

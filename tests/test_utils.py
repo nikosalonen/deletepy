@@ -277,3 +277,214 @@ def test_looks_like_email(value, expected):
     from src.deletepy.utils.auth_utils import looks_like_email
 
     assert looks_like_email(value) is expected
+
+
+class TestConfirmAction:
+    """confirm_action: one y/N question that never crashes on odd input."""
+
+    @staticmethod
+    def _ask(answers, default=False):
+        from src.deletepy.utils.display_utils import confirm_action
+
+        with patch("builtins.input", side_effect=answers) as mock_input:
+            result = confirm_action("Delete checkpoint cp-1?", default=default)
+        return result, mock_input
+
+    @pytest.mark.parametrize("answer", ["y", "Y", "yes", " YES "])
+    def test_yes_answers_confirm(self, answer):
+        result, _ = self._ask([answer])
+        assert result is True
+
+    @pytest.mark.parametrize("answer", ["n", "No", ""])
+    def test_no_or_empty_cancels_by_default(self, answer, capsys):
+        result, _ = self._ask([answer])
+        assert result is False
+        assert "Cancelled." in capsys.readouterr().out
+
+    def test_empty_answer_uses_a_yes_default(self):
+        result, _ = self._ask([""], default=True)
+        assert result is True
+
+    def test_prompt_shows_the_default(self):
+        _, mock_input = self._ask(["n"])
+        assert mock_input.call_args.args[0] == "Delete checkpoint cp-1? [y/N]: "
+
+    def test_unclear_answer_asks_again(self, capsys):
+        result, mock_input = self._ask(["maybe", "y"])
+        assert result is True
+        assert mock_input.call_count == 2
+        assert "Please answer y or n." in capsys.readouterr().out
+
+    def test_gives_up_after_three_unclear_answers(self):
+        result, mock_input = self._ask(["a", "b", "c", "y"])
+        assert result is False
+        assert mock_input.call_count == 3
+
+    @pytest.mark.parametrize("error", [EOFError, KeyboardInterrupt])
+    def test_closed_input_or_ctrl_c_cancels(self, error, capsys):
+        result, _ = self._ask(error)
+        assert result is False
+        assert "Cancelled." in capsys.readouterr().out
+
+
+class TestConfirmByTyping:
+    """confirm_by_typing: the user must type the exact word."""
+
+    @staticmethod
+    def _type(answers):
+        from src.deletepy.utils.display_utils import confirm_by_typing
+
+        with patch("builtins.input", side_effect=answers) as mock_input:
+            result = confirm_by_typing("delete")
+        return result, mock_input
+
+    @pytest.mark.parametrize("answer", ["delete", "DELETE", " delete "])
+    def test_the_word_confirms(self, answer):
+        result, _ = self._type([answer])
+        assert result is True
+
+    def test_prompt_names_the_word(self):
+        _, mock_input = self._type([""])
+        assert "Type 'delete' to continue" in mock_input.call_args.args[0]
+
+    def test_wrong_word_cancels_and_says_why(self, capsys):
+        result, mock_input = self._type(["y"])
+        out = capsys.readouterr().out
+        assert result is False
+        # No second chance: a wrong word on a destructive prompt is a stop.
+        assert mock_input.call_count == 1
+        assert "You typed 'y', not 'delete'." in out
+        assert "Cancelled." in out
+
+    @pytest.mark.parametrize("answers", [[""], EOFError, KeyboardInterrupt])
+    def test_empty_or_closed_input_cancels(self, answers, capsys):
+        result, _ = self._type(answers)
+        assert result is False
+        assert "Cancelled." in capsys.readouterr().out
+
+
+class TestConfirmInProduction:
+    """confirm_in_production: one summary layout for every production prompt."""
+
+    def test_change_shows_summary_and_requires_the_word(self, capsys):
+        from src.deletepy.utils.display_utils import confirm_in_production
+
+        with patch("builtins.input", return_value="unlink") as mock_input:
+            result = confirm_in_production(
+                "Unlink social identities",
+                ["Delete 2 users", "Unlink 3 identities"],
+                tenant="acme.eu.auth0.com",
+                confirm_word="unlink",
+                warnings=["Something to know"],
+            )
+        out = capsys.readouterr().out
+        assert result is True
+        assert "PRODUCTION" in out
+        assert "acme.eu.auth0.com" in out
+        assert "Unlink social identities" in out
+        assert "- Delete 2 users" in out
+        assert "- Unlink 3 identities" in out
+        assert "Something to know" in out
+        assert "Type 'unlink'" in mock_input.call_args.args[0]
+
+    def test_read_only_work_asks_yes_or_no(self):
+        from src.deletepy.utils.display_utils import confirm_in_production
+
+        with patch("builtins.input", return_value="y") as mock_input:
+            result = confirm_in_production(
+                "Export 3 users", ["Nothing is changed."], tenant="acme.auth0.com"
+            )
+        assert result is True
+        assert mock_input.call_args.args[0] == "Continue? [y/N]: "
+
+    def test_unknown_tenant_is_shown_as_unknown(self, capsys):
+        from src.deletepy.utils.display_utils import confirm_in_production
+
+        with patch("builtins.input", return_value="n"):
+            confirm_in_production("Export 3 users", tenant=None)
+        assert "tenant: unknown" in capsys.readouterr().out
+
+
+class TestConfirmProductionOperation:
+    """The users block/delete/revoke-grants-only production prompt."""
+
+    @staticmethod
+    def _confirm(operation, count, answer, **kwargs):
+        from src.deletepy.utils.display_utils import confirm_production_operation
+
+        with patch("builtins.input", return_value=answer) as mock_input:
+            result = confirm_production_operation(operation, count, **kwargs)
+        return result, mock_input.call_args.args[0]
+
+    @pytest.mark.parametrize(
+        ("operation", "word", "summary"),
+        [
+            ("block", "block", "Block 3 users"),
+            ("delete", "delete", "Delete 3 users"),
+            ("revoke-grants-only", "revoke", "Revoke sessions and grants for 3 users"),
+        ],
+    )
+    def test_each_operation_has_its_own_word(self, operation, word, summary, capsys):
+        result, prompt = self._confirm(operation, 3, word, tenant="acme.auth0.com")
+        out = capsys.readouterr().out
+        assert result is True
+        assert summary in out
+        assert "acme.auth0.com" in out
+        assert f"Type '{word}'" in prompt
+
+    def test_typing_yes_no_longer_confirms(self):
+        result, _ = self._confirm("delete", 3, "yes")
+        assert result is False
+
+    def test_delete_says_it_cannot_be_undone(self, capsys):
+        self._confirm("delete", 3, "")
+        assert "cannot be undone" in capsys.readouterr().out
+
+    def test_block_says_users_can_be_unblocked(self, capsys):
+        self._confirm("block", 3, "")
+        assert "unblock" in capsys.readouterr().out
+
+    def test_one_user_is_singular(self, capsys):
+        self._confirm("delete", 1, "")
+        out = capsys.readouterr().out
+        assert "Delete 1 user\n" in out
+
+    def test_modifiers_are_listed_as_warnings(self, capsys):
+        self._confirm("block", 2, "", rotate_password=True, force_otp=True)
+        out = capsys.readouterr().out
+        assert "--rotate-password" in out
+        assert "--force-otp" in out
+
+    def test_rejects_a_non_positive_count(self):
+        from src.deletepy.utils.display_utils import confirm_production_operation
+
+        with pytest.raises(ValueError):
+            confirm_production_operation("delete", 0)
+
+
+class TestChooseOption:
+    """choose_option: pick one of a few words, or skip."""
+
+    @staticmethod
+    def _choose(answers):
+        from src.deletepy.utils.display_utils import choose_option
+
+        with patch("builtins.input", side_effect=answers) as mock_input:
+            result = choose_option("Which environment?", ["dev", "prod"])
+        return result, mock_input
+
+    @pytest.mark.parametrize(("answer", "expected"), [("prod", "prod"), ("DEV", "dev")])
+    def test_a_choice_is_returned_in_lower_case(self, answer, expected):
+        result, _ = self._choose([answer])
+        assert result == expected
+
+    @pytest.mark.parametrize("answers", [[""], EOFError, KeyboardInterrupt])
+    def test_empty_or_closed_input_skips(self, answers):
+        result, _ = self._choose(answers)
+        assert result is None
+
+    def test_unknown_answer_asks_again(self, capsys):
+        result, mock_input = self._choose(["staging", "dev"])
+        assert result == "dev"
+        assert mock_input.call_count == 2
+        assert "dev, prod" in capsys.readouterr().out

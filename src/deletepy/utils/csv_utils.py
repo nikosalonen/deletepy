@@ -11,7 +11,12 @@ from ..core.auth0_client import Auth0Client, create_client_from_token
 from ..core.config import get_base_url
 from ..core.exceptions import FileOperationError
 from ..operations.user_ops import get_user_details
-from ..utils.display_utils import print_error, print_info, print_warning
+from ..utils.display_utils import (
+    choose_option,
+    print_error,
+    print_info,
+    print_warning,
+)
 from .auth_utils import AUTH0_USER_ID_PREFIXES, is_auth0_user_id
 from .file_utils import safe_file_read, safe_file_write
 from .validators import SecurityValidator
@@ -750,17 +755,13 @@ def _handle_conversion(
         print_warning(
             f"Requested output type '{output_type}' but no environment specified."
         )
-        response = (
-            input(
-                "Do you want to fetch this data from Auth0? Specify environment (dev/prod) or press Enter to skip: "
-            )
-            .strip()
-            .lower()
+        chosen_env = choose_option(
+            "Fetch this data from Auth0? Type dev or prod, or press Enter to skip:",
+            ["dev", "prod"],
         )
-        if response in ["dev", "prod"]:
-            return _convert_to_output_type(identifiers, output_type, response)
-        else:
-            print_info("Skipping Auth0 data fetch. Using original identifiers.")
+        if chosen_env:
+            return _convert_to_output_type(identifiers, output_type, chosen_env)
+        print_info("Skipping Auth0 data fetch. Using original identifiers.")
     # Non-interactive mode or user declined - return original identifiers
     return [
         item.identifier if isinstance(item, CsvRowData) else item
