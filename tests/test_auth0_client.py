@@ -970,6 +970,22 @@ class TestAuth0ClientUserOperations:
         assert result.success is True
         call_args = mock_request.call_args
         assert "/sessions" in call_args.kwargs["url"]
+        assert call_args.kwargs["params"] == {"take": 100}
+
+    @patch("src.deletepy.core.auth0_client.requests.request")
+    @patch("src.deletepy.core.auth0_client.time.sleep")
+    def test_get_user_sessions_next_page(self, mock_sleep, mock_request):
+        """The cursor from the previous page is sent as "from"."""
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+        mock_response.headers = {}
+        mock_response.text = '{"sessions": []}'
+        mock_response.json.return_value = {"sessions": []}
+        mock_request.return_value = mock_response
+
+        self.client.get_user_sessions("auth0%7C123", from_cursor="abc")
+
+        assert mock_request.call_args.kwargs["params"] == {"take": 100, "from": "abc"}
 
     @patch("src.deletepy.core.auth0_client.requests.request")
     @patch("src.deletepy.core.auth0_client.time.sleep")

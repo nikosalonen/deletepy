@@ -53,13 +53,29 @@ def is_auth0_user_id(identifier: str) -> bool:
     return identifier.startswith(AUTH0_USER_ID_PREFIXES)
 
 
+def looks_like_email(identifier: str) -> bool:
+    """Check if an input value should be treated as an email address.
+
+    User IDs can contain an @ sign too, as in "samlp|my-connection|john@example.com".
+    A value with a pipe is always treated as a user ID.
+
+    Args:
+        identifier: Input value to check
+
+    Returns:
+        True if the value contains an @ sign and no pipe
+    """
+    return "@" in identifier and "|" not in identifier
+
+
 def validate_auth0_user_id(user_id: str) -> bool:
     """Validate Auth0 user ID format.
 
-    Auth0 user IDs typically follow patterns like:
+    Auth0 user IDs are "provider|identifier", for example:
     - auth0|123456789012345678901234
     - google-oauth2|123456789012345678901
-    - email|507f1f77bcf86cd799439011
+    - apple|001234.0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d.1234
+    - samlp|my-connection|john@example.com (enterprise IDs add a connection)
 
     Args:
         user_id: The user ID to validate
@@ -75,13 +91,16 @@ def validate_auth0_user_id(user_id: str) -> bool:
 
 
 def parse_auth0_user_id(user_id: str) -> tuple[str, str]:
-    """Parse Auth0 user ID into connection and identifier parts.
+    """Split an Auth0 user ID at the first pipe into provider and identifier.
+
+    The identifier can contain more pipes, as in "my-connection|id" for
+    enterprise logins.
 
     Args:
         user_id: Auth0 user ID to parse
 
     Returns:
-        Tuple of (connection, identifier)
+        Tuple of (provider, identifier)
 
     Raises:
         ValueError: If user_id is not a valid Auth0 user ID format

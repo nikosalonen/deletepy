@@ -32,7 +32,7 @@ def secure_url_encode(value: str, context: str = "URL parameter") -> str:
     if "user" in context.lower() or "id" in context.lower():
         result = InputValidator.validate_auth0_user_id_enhanced(value)
         if not result.is_valid:
-            raise ValueError(f"Invalid {context}: {result.error_message}")
+            raise ValueError(f"Invalid {context} {value!r}: {result.error_message}")
 
     # URL encode the value
     encoded = quote(value, safe="")

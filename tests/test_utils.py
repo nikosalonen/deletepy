@@ -261,3 +261,19 @@ class TestGracefulShutdown:
             signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
 
         assert "Shutdown requested" in capfd.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("user@example.com", True),
+        ("samlp|my-connection|john@example.com", False),
+        ("auth0|123", False),
+        ("no-at-sign", False),
+    ],
+)
+def test_looks_like_email(value, expected):
+    """A value with a pipe is a user ID, even when it contains an @ sign."""
+    from src.deletepy.utils.auth_utils import looks_like_email
+
+    assert looks_like_email(value) is expected

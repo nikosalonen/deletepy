@@ -26,6 +26,9 @@ class HttpMethod(Enum):
 # Methods safe to retry on 5xx without risking duplicated side effects.
 _IDEMPOTENT_METHODS = {HttpMethod.GET, HttpMethod.PUT, HttpMethod.DELETE}
 
+# Largest page the user sessions endpoint allows
+SESSIONS_PAGE_SIZE = 100
+
 
 @dataclass
 class APIResponse:
@@ -567,17 +570,24 @@ class Auth0Client:
         """
         return self.update_user(user_id, {"blocked": True})
 
-    def get_user_sessions(self, user_id: str) -> APIResponse:
-        """Get active sessions for a user.
+    def get_user_sessions(
+        self, user_id: str, from_cursor: str | None = None
+    ) -> APIResponse:
+        """Get one page of active sessions for a user.
 
         Args:
             user_id: URL-encoded Auth0 user ID
+            from_cursor: The "next" value from the previous page, if any
 
         Returns:
-            APIResponse: Response containing sessions list
+            APIResponse: Data has "sessions" and, if more pages exist, "next"
         """
+        params: dict[str, Any] = {"take": SESSIONS_PAGE_SIZE}
+        if from_cursor:
+            params["from"] = from_cursor
         return self.get(
             endpoint=f"/api/v2/users/{user_id}/sessions",
+            params=params,
             operation_name="get user sessions",
         )
 

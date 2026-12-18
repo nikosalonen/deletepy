@@ -1,4 +1,4 @@
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 from src.deletepy.core.auth0_client import APIResponse, Auth0Client
 from src.deletepy.operations.user_ops import (
@@ -98,6 +98,40 @@ def test_block_user_failure():
     client.block_user.return_value = APIResponse(
         success=False, status_code=400, error_message="Bad request"
     )
+
+    result = block_user("auth0|test_user_id", client)
+
+    assert result is False
+    client.block_user.assert_called_once_with("auth0%7Ctest_user_id")
+
+
+def test_block_user_fails_when_grant_revocation_fails():
+    """The user is blocked, but the result reports the failed grant revocation."""
+    client = _make_client()
+
+    client.get_user_sessions.return_value = APIResponse(
+        success=True, status_code=200, data={"sessions": []}
+    )
+    client.delete_user_grants.return_value = APIResponse(
+        success=False, status_code=500, error_message="Server error"
+    )
+    client.block_user.return_value = APIResponse(success=True, status_code=200)
+
+    result = block_user("auth0|test_user_id", client)
+
+    assert result is False
+    client.block_user.assert_called_once_with("auth0%7Ctest_user_id")
+
+
+def test_block_user_fails_when_session_revocation_fails():
+    """The user is blocked, but the result reports the failed session revocation."""
+    client = _make_client()
+
+    client.get_user_sessions.return_value = APIResponse(
+        success=False, status_code=500, error_message="Server error"
+    )
+    client.delete_user_grants.return_value = APIResponse(success=True, status_code=204)
+    client.block_user.return_value = APIResponse(success=True, status_code=200)
 
     result = block_user("auth0|test_user_id", client)
 
@@ -205,7 +239,10 @@ def test_execute_user_operation_force_otp_block():
             "src.deletepy.operations.user_ops.set_requires_additional_verification",
             return_value=True,
         ) as mock_force_otp,
-        patch("src.deletepy.operations.user_ops.block_user", return_value=True),
+        patch(
+            "src.deletepy.operations.user_ops._block_user_steps",
+            return_value=(True, True),
+        ),
     ):
         result = _execute_user_operation(
             "block",
@@ -228,7 +265,10 @@ def test_execute_user_operation_force_otp_failure_does_not_gate_success():
             "src.deletepy.operations.user_ops.set_requires_additional_verification",
             return_value=False,
         ),
-        patch("src.deletepy.operations.user_ops.block_user", return_value=True),
+        patch(
+            "src.deletepy.operations.user_ops._block_user_steps",
+            return_value=(True, True),
+        ),
     ):
         result = _execute_user_operation(
             "block",
@@ -254,7 +294,10 @@ def test_execute_user_operation_force_otp_success_not_recorded():
             "src.deletepy.operations.user_ops.set_requires_additional_verification",
             return_value=True,
         ),
-        patch("src.deletepy.operations.user_ops.block_user", return_value=True),
+        patch(
+            "src.deletepy.operations.user_ops._block_user_steps",
+            return_value=(True, True),
+        ),
     ):
         result = _execute_user_operation(
             "block",
@@ -283,7 +326,10 @@ def test_execute_user_operation_force_otp_failure_not_recorded_when_primary_fail
             "src.deletepy.operations.user_ops.set_requires_additional_verification",
             return_value=False,
         ),
-        patch("src.deletepy.operations.user_ops.block_user", return_value=False),
+        patch(
+            "src.deletepy.operations.user_ops._block_user_steps",
+            return_value=(False, True),
+        ),
     ):
         result = _execute_user_operation(
             "block",
@@ -601,9 +647,9 @@ def test_revoke_user_sessions_delete_failure():
         success=False, status_code=403, error_message="Forbidden"
     )
 
-    # Should not raise, just prints warning
-    revoke_user_sessions("auth0|test_user_id", client)
+    result = revoke_user_sessions("auth0|test_user_id", client)
 
+    assert result is False
     client.delete_session.assert_called_once_with("session1")
 
 
@@ -618,9 +664,10 @@ def test_revoke_user_sessions_session_without_id():
     )
     client.delete_session.return_value = APIResponse(success=True, status_code=204)
 
-    revoke_user_sessions("auth0|test_user_id", client)
+    result = revoke_user_sessions("auth0|test_user_id", client)
 
-    # Only the valid session should be deleted
+    # Only the valid session should be deleted, and the skip is not a failure
+    assert result is True
     client.delete_session.assert_called_once_with("session1")
 
 
@@ -782,7 +829,10 @@ def test_execute_user_operation_records_orphan_when_primary_fails():
             "src.deletepy.operations.user_ops.set_requires_additional_verification",
             return_value=True,
         ),
-        patch("src.deletepy.operations.user_ops.block_user", return_value=False),
+        patch(
+            "src.deletepy.operations.user_ops._block_user_steps",
+            return_value=(False, True),
+        ),
     ):
         ok = _execute_user_operation(
             "block",
@@ -807,7 +857,10 @@ def test_execute_user_operation_no_orphan_when_flag_also_failed():
             "src.deletepy.operations.user_ops.set_requires_additional_verification",
             return_value=False,
         ),
-        patch("src.deletepy.operations.user_ops.block_user", return_value=False),
+        patch(
+            "src.deletepy.operations.user_ops._block_user_steps",
+            return_value=(False, True),
+        ),
     ):
         ok = _execute_user_operation(
             "block",
@@ -879,7 +932,10 @@ def test_force_otp_failures_reach_checkpoint_and_summary(tmp_path):
             "src.deletepy.operations.user_ops.set_requires_additional_verification",
             return_value=False,
         ),
-        patch("src.deletepy.operations.user_ops.block_user", return_value=True),
+        patch(
+            "src.deletepy.operations.user_ops._block_user_steps",
+            return_value=(True, True),
+        ),
         patch(
             "src.deletepy.operations.user_ops._print_user_operation_summary"
         ) as mock_summary,
@@ -925,6 +981,7 @@ def test_summary_reports_cumulative_lists_not_session_lists(tmp_path):
     checkpoint.results.force_otp_failed = ["auth0|earlier-run"]
     checkpoint.results.force_otp_orphaned = []
     checkpoint.results.failed_users = ["auth0|earlier-failed"]
+    checkpoint.results.revocation_incomplete = ["auth0|earlier-partial"]
 
     # Empty tracking_state stands in for a resumed run whose own batches were clean.
     tracking_state = {
@@ -947,7 +1004,10 @@ def test_summary_reports_cumulative_lists_not_session_lists(tmp_path):
     assert checkpoint.status == CheckpointStatus.COMPLETED
     assert mock_summary.call_args.args[6] == ["auth0|earlier-run"]
     mock_report.assert_called_once_with(
-        ["auth0|earlier-failed"], "block", checkpoint.checkpoint_id
+        ["auth0|earlier-failed"],
+        "block",
+        checkpoint.checkpoint_id,
+        revocation_incomplete=["auth0|earlier-partial"],
     )
 
 
@@ -1047,7 +1107,10 @@ def test_failed_users_record_resolved_id_not_email():
             "src.deletepy.operations.user_ops.get_user_id_from_email",
             return_value=["auth0|resolved"],
         ),
-        patch("src.deletepy.operations.user_ops.block_user", return_value=False),
+        patch(
+            "src.deletepy.operations.user_ops._block_user_steps",
+            return_value=(False, True),
+        ),
     ):
         results = _process_user_batch(["user@example.com"], client, "block")
 
@@ -1188,11 +1251,11 @@ def test_ctrl_c_mid_batch_keeps_unreached_users_for_resume(tmp_path):
         blocked.append(user_id)
         if user_id == "auth0|1":
             _send_ctrl_c()
-        return True
+        return True, True
 
     with (
         patch(
-            "src.deletepy.operations.user_ops.block_user",
+            "src.deletepy.operations.user_ops._block_user_steps",
             side_effect=block_then_interrupt,
         ),
         patch("src.deletepy.operations.user_ops._print_user_operation_summary"),
@@ -1216,7 +1279,8 @@ def test_ctrl_c_mid_batch_keeps_unreached_users_for_resume(tmp_path):
     # Resume picks up exactly the unreached users.
     with (
         patch(
-            "src.deletepy.operations.user_ops.block_user", return_value=True
+            "src.deletepy.operations.user_ops._block_user_steps",
+            return_value=(True, True),
         ) as mock_block,
         patch("src.deletepy.operations.user_ops._print_user_operation_summary"),
     ):
@@ -1244,10 +1308,12 @@ def test_ctrl_c_during_last_batch_is_not_finalized_as_completed(tmp_path):
 
     def interrupt(user_id, _client, _rotate):
         _send_ctrl_c()
-        return True
+        return True, True
 
     with (
-        patch("src.deletepy.operations.user_ops.block_user", side_effect=interrupt),
+        patch(
+            "src.deletepy.operations.user_ops._block_user_steps", side_effect=interrupt
+        ),
         patch(
             "src.deletepy.operations.user_ops._finalize_batch_processing"
         ) as mock_finalize,
@@ -1280,11 +1346,11 @@ def test_ctrl_c_during_last_user_still_finalizes(tmp_path, monkeypatch):
     def fail_first_interrupt_last(user_id, _client, _rotate):
         if user_id == "auth0|2":
             _send_ctrl_c()
-        return user_id != "auth0|1"
+        return user_id != "auth0|1", True
 
     with (
         patch(
-            "src.deletepy.operations.user_ops.block_user",
+            "src.deletepy.operations.user_ops._block_user_steps",
             side_effect=fail_first_interrupt_last,
         ),
         patch("src.deletepy.operations.user_ops._print_user_operation_summary"),
@@ -1320,10 +1386,10 @@ def test_ctrl_c_marks_skipped_and_failed_users_as_handled(tmp_path):
     def block(user_id, _client, _rotate):
         if user_id == "auth0|ok":
             _send_ctrl_c()
-        return user_id != "auth0|fail"
+        return user_id != "auth0|fail", True
 
     with (
-        patch("src.deletepy.operations.user_ops.block_user", side_effect=block),
+        patch("src.deletepy.operations.user_ops._block_user_steps", side_effect=block),
         patch(
             "src.deletepy.operations.user_ops.get_user_id_from_email",
             return_value=[],
@@ -1364,7 +1430,10 @@ def test_ctrl_c_during_summary_does_not_cancel_finished_run(tmp_path):
         handler(signal.SIGINT, None)
 
     with (
-        patch("src.deletepy.operations.user_ops.block_user", return_value=True),
+        patch(
+            "src.deletepy.operations.user_ops._block_user_steps",
+            return_value=(True, True),
+        ),
         patch(
             "src.deletepy.operations.user_ops._print_user_operation_summary",
             side_effect=press_ctrl_c_twice,
@@ -1381,3 +1450,158 @@ def test_ctrl_c_during_summary_does_not_cancel_finished_run(tmp_path):
     assert result is None
     checkpoint = manager.list_checkpoints()[0]
     assert checkpoint.status == CheckpointStatus.COMPLETED
+
+
+# ---------- sessions: paging and mixed results ----------
+
+
+def test_revoke_user_sessions_follows_next_cursor():
+    """Sessions past the first page are fetched and revoked too."""
+    client = _make_client()
+    client.get_user_sessions.side_effect = [
+        APIResponse(
+            success=True,
+            status_code=200,
+            data={"sessions": [{"id": "s1"}], "next": "cursor1"},
+        ),
+        APIResponse(success=True, status_code=200, data={"sessions": [{"id": "s2"}]}),
+    ]
+    client.delete_session.return_value = APIResponse(success=True, status_code=204)
+
+    assert revoke_user_sessions("auth0|u", client) is True
+
+    assert client.get_user_sessions.call_args_list == [
+        call("auth0%7Cu"),
+        call("auth0%7Cu", from_cursor="cursor1"),
+    ]
+    assert client.delete_session.call_args_list == [call("s1"), call("s2")]
+
+
+def test_revoke_user_sessions_mixed_results_tries_all_and_fails():
+    client = _make_client()
+    client.get_user_sessions.return_value = APIResponse(
+        success=True,
+        status_code=200,
+        data={"sessions": [{"id": "s1"}, {"id": "s2"}, {"id": "s3"}]},
+    )
+    client.delete_session.side_effect = [
+        APIResponse(success=True, status_code=204),
+        APIResponse(success=False, status_code=503, error_message="unavailable"),
+        APIResponse(success=True, status_code=204),
+    ]
+
+    assert revoke_user_sessions("auth0|u", client) is False
+    assert client.delete_session.call_count == 3
+
+
+def test_revoke_grants_only_fails_when_a_session_delete_fails():
+    client = _make_client()
+    client.get_user_sessions.return_value = APIResponse(
+        success=True, status_code=200, data={"sessions": [{"id": "s1"}, {"id": "s2"}]}
+    )
+    client.delete_session.side_effect = [
+        APIResponse(success=False, status_code=503, error_message="unavailable"),
+        APIResponse(success=True, status_code=204),
+    ]
+    client.delete_user_grants.return_value = APIResponse(success=True, status_code=204)
+
+    assert _execute_user_operation("revoke-grants-only", "auth0|u", client) is False
+    assert client.delete_session.call_count == 2
+
+
+# ---------- partial block ----------
+
+
+def test_partially_blocked_user_is_reported_as_revocation_incomplete():
+    """Blocked users are not failed or orphaned when only cleanup failed."""
+    from src.deletepy.operations.user_ops import _process_user_batch
+
+    client = _make_client()
+    client.update_user.return_value = APIResponse(success=True, status_code=200)
+    client.get_user_sessions.return_value = APIResponse(
+        success=True, status_code=200, data={"sessions": []}
+    )
+    client.delete_user_grants.return_value = APIResponse(
+        success=False, status_code=500, error_message="Server error"
+    )
+    client.block_user.return_value = APIResponse(success=True, status_code=200)
+
+    results = _process_user_batch(
+        ["auth0|u1"], client, "block", UserOperationOptions(force_otp=True)
+    )
+
+    assert results["processed_count"] == 1
+    assert results["failed_users"] == []
+    assert results["force_otp_orphaned"] == []
+    assert results["revocation_incomplete"] == ["auth0|u1"]
+
+
+def test_report_failed_users_adds_revocation_incomplete_to_retry_file(
+    tmp_path, monkeypatch
+):
+    from src.deletepy.operations.user_ops import _report_failed_users
+
+    monkeypatch.chdir(tmp_path)
+    lines: list[str] = []
+    with patch(
+        "src.deletepy.operations.user_ops.print_warning",
+        side_effect=lambda msg, *a, **kw: lines.append(str(msg)),
+    ):
+        _report_failed_users(
+            ["auth0|1"], "block", "abc", revocation_incomplete=["auth0|2"]
+        )
+
+    assert (tmp_path / "failed_block_abc.txt").read_text() == "auth0|1\nauth0|2\n"
+    output = "\n".join(lines)
+    assert "revocation incomplete (1)" in output.lower()
+    assert "auth0|2" in output
+
+
+# ---------- IDs that cannot be used ----------
+
+
+def test_enterprise_id_with_at_sign_is_not_looked_up_as_email():
+    from src.deletepy.operations.user_ops import _resolve_user_identifier_for_batch
+
+    client = _make_client()
+    results = {"not_found_users": [], "multiple_users": {}, "invalid_user_ids": []}
+
+    resolved = _resolve_user_identifier_for_batch(
+        "samlp|corp|john@example.com", client, results
+    )
+
+    assert resolved == "samlp|corp|john@example.com"
+    client.get_users_by_email.assert_not_called()
+
+
+def test_email_resolving_to_unusable_id_is_recorded_as_invalid():
+    from src.deletepy.operations.user_ops import _resolve_user_identifier_for_batch
+
+    client = _make_client()
+    client.get_users_by_email.return_value = APIResponse(
+        success=True, status_code=200, data=[{"user_id": "samlp|shib|abc/def="}]
+    )
+    results = {"not_found_users": [], "multiple_users": {}, "invalid_user_ids": []}
+
+    resolved = _resolve_user_identifier_for_batch("user@example.com", client, results)
+
+    assert resolved is None
+    assert results["invalid_user_ids"] == [
+        "samlp|shib|abc/def= (resolved from user@example.com)"
+    ]
+
+
+def test_batch_continues_when_a_user_id_is_rejected():
+    """A ValueError for one user is recorded; the rest of the batch still runs."""
+    from src.deletepy.operations.user_ops import _process_user_batch
+
+    client = _make_client()
+    with patch(
+        "src.deletepy.operations.user_ops._execute_user_operation",
+        side_effect=[ValueError("bad id"), True],
+    ):
+        results = _process_user_batch(["auth0|1", "auth0|2"], client, "block")
+
+    assert results["processed_count"] == 1
+    assert results["skipped_count"] == 1
+    assert results["invalid_user_ids"] == ["auth0|1 (bad id)"]

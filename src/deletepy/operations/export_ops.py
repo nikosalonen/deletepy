@@ -14,6 +14,7 @@ from ..models.checkpoint import (
     OperationConfig,
     OperationType,
 )
+from ..utils.auth_utils import looks_like_email
 from ..utils.checkpoint_manager import CheckpointManager
 from ..utils.checkpoint_utils import (
     handle_checkpoint_error as _base_checkpoint_error,
@@ -145,7 +146,7 @@ def _fetch_user_data(
             or InputValidator.validate_auth0_user_id_enhanced(email).is_valid
         )
 
-        if looks_like_user_id and "@" not in email:
+        if looks_like_user_id and not looks_like_email(email):
             # Direct user ID lookup - single API call
             user_details = get_user_details(email, client)
             if user_details:

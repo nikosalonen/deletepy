@@ -40,7 +40,6 @@ class InputValidator:
     )
 
     # Auth0 user ID patterns
-    AUTH0_USER_ID_PATTERN = re.compile(r"^[a-zA-Z0-9\-_]+\|[a-zA-Z0-9\-_]+$")
 
     # Known Auth0 connection types - imported from auth_utils (single source of truth)
     KNOWN_AUTH0_CONNECTIONS = AUTH0_CONNECTIONS
@@ -190,6 +189,9 @@ class InputValidator:
     def validate_auth0_user_id_enhanced(user_id: str) -> ValidationResult:
         """Enhanced Auth0 user ID validation with better error messages.
 
+        The first pipe splits the provider from the identifier. The identifier
+        may contain more pipes, as in "samlp|my-connection|john@example.com".
+
         Args:
             user_id: Auth0 user ID to validate
 
@@ -233,32 +235,25 @@ class InputValidator:
                     error_message=f"User ID contains dangerous character: {repr(char)}",
                 )
 
-        # Check basic format (connection|identifier)
+        # Check basic format (provider|identifier)
         if "|" not in user_id:
             return ValidationResult(
                 is_valid=False,
                 error_message="Auth0 user ID must contain a pipe (|) separator",
                 suggestions=[
-                    "Format should be: connection|identifier (e.g., auth0|123456)"
+                    "Format should be: provider|identifier (e.g., auth0|123456)"
                 ],
             )
 
-        # Split and validate parts
-        parts = user_id.split("|")
-        if len(parts) != 2:
+        # Split on the first pipe only. The identifier can hold more pipes:
+        # enterprise and custom connections add a connection segment, as in
+        # "samlp|my-connection|john@example.com".
+        provider, identifier = user_id.split("|", 1)
+
+        if not provider:
             return ValidationResult(
                 is_valid=False,
-                error_message="Auth0 user ID must have exactly one pipe (|) separator",
-                suggestions=["Format should be: connection|identifier"],
-            )
-
-        connection, identifier = parts
-
-        # Validate connection part
-        if not connection:
-            return ValidationResult(
-                is_valid=False,
-                error_message="Connection part (before |) cannot be empty",
+                error_message="Provider part (before |) cannot be empty",
             )
 
         if not identifier:
@@ -267,37 +262,43 @@ class InputValidator:
                 error_message="Identifier part (after |) cannot be empty",
             )
 
-        # Check connection format
-        if not re.match(r"^[a-zA-Z0-9\-_]+$", connection):
+        if not re.match(r"^[a-zA-Z0-9\-_]+$", provider):
             return ValidationResult(
                 is_valid=False,
-                error_message="Connection part contains invalid characters (only letters, numbers, hyphens, and underscores allowed)",
+                error_message="Provider part contains invalid characters (only letters, numbers, hyphens, and underscores allowed)",
             )
 
-        # Check identifier format
-        if not re.match(r"^[a-zA-Z0-9\-_]+$", identifier):
+        if not all(identifier.split("|")):
             return ValidationResult(
                 is_valid=False,
-                error_message="Identifier part contains invalid characters (only letters, numbers, hyphens, and underscores allowed)",
+                error_message="Identifier part has an empty segment (two pipes in a row or a trailing pipe)",
             )
 
-        # Validate against known connection types
-        if connection not in InputValidator.KNOWN_AUTH0_CONNECTIONS:
-            result.add_warning(f"Unknown connection type: {connection}")
+        # Check identifier format. Apple IDs contain dots, SAML IDs are often
+        # email addresses, and some IDs are base64 with "+" and "=".
+        if not re.match(r"^[a-zA-Z0-9\-_.@+:=|]+$", identifier):
+            return ValidationResult(
+                is_valid=False,
+                error_message="Identifier part contains invalid characters (only letters, numbers, and - _ . @ + : = | allowed)",
+            )
+
+        # Unknown providers (e.g. oauth2, waad) are valid but worth a warning
+        if provider not in InputValidator.KNOWN_AUTH0_CONNECTIONS:
+            result.add_warning(f"Unknown provider: {provider}")
             result.add_suggestion(
-                f"Known connection types: {', '.join(sorted(InputValidator.KNOWN_AUTH0_CONNECTIONS))}"
+                f"Known providers: {', '.join(sorted(InputValidator.KNOWN_AUTH0_CONNECTIONS))}"
             )
 
         # Check for suspicious patterns
-        if connection.startswith("-") or connection.endswith("-"):
-            result.add_warning("Connection part starts or ends with hyphen")
+        if provider.startswith("-") or provider.endswith("-"):
+            result.add_warning("Provider part starts or ends with hyphen")
 
         if identifier.startswith("-") or identifier.endswith("-"):
             result.add_warning("Identifier part starts or ends with hyphen")
 
         # Length checks for parts
-        if len(connection) > 50:
-            result.add_warning("Connection part is unusually long")
+        if len(provider) > 50:
+            result.add_warning("Provider part is unusually long")
 
         if len(identifier) > 100:
             result.add_warning("Identifier part is unusually long")
