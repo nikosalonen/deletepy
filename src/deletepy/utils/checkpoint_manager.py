@@ -640,8 +640,8 @@ class CheckpointManager:
             ("Force-OTP Failed", results.force_otp_failed),
             ("Force-OTP Orphaned", results.force_otp_orphaned),
             ("Revocation Incomplete", results.revocation_incomplete),
-            ("Password Rotation Failed", results.password_rotation_failed),
-            ("No Password To Rotate", results.no_password_users),
+            ("Password Rotation Failed", results.rotation_failed_users),
+            ("No Password To Rotate", results.users_without_database),
             ("Unblocked Users", results.unblocked_users),
             ("Failed Users", results.failed_users),
         ):

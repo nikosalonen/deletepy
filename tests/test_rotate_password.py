@@ -79,7 +79,7 @@ class TestRotatePasswordCommand:
         result = cli.run("users", "rotate-password", "u.txt")
 
         assert result.exit_code == 0, result.output
-        assert _results(cli)["no_password_users"] == ["facebook|2"]
+        assert _results(cli)["users_without_database"] == ["facebook|2"]
         assert _results(cli)["failed_users"] == []
         assert "Total users processed: 1" in result.stdout
         assert "Total users skipped: 1" in result.stdout
@@ -108,7 +108,7 @@ class TestRotatePasswordCommand:
 
         assert result.exit_code == 1
         assert _results(cli)["failed_users"] == ["auth0|1"]
-        assert _results(cli)["no_password_users"] == []
+        assert _results(cli)["users_without_database"] == []
 
     def test_dry_run_changes_nothing_and_shows_who_is_skipped(self, cli):
         cli.auth0 = FakeAuth0(_db_user("auth0|1"), make_user("facebook|2"))
@@ -167,7 +167,7 @@ class TestRotatePasswordFlag:
 
         assert result.exit_code == 1
         results = _results(cli)
-        assert results["password_rotation_failed"] == ["auth0|1"]
+        assert results["rotation_failed_users"] == ["auth0|1"]
         assert results["failed_users"] == []
         assert results["processed_count"] == 2
         (retry_file,) = cli.path.glob("failed_*.txt")
@@ -190,5 +190,5 @@ class TestRotatePasswordFlag:
 
         assert result.exit_code == 0, result.output
         assert cli.auth0.users["facebook|1"]["blocked"] is True
-        assert _results(cli)["no_password_users"] == ["facebook|1"]
+        assert _results(cli)["users_without_database"] == ["facebook|1"]
         assert "facebook|1" in result.stdout

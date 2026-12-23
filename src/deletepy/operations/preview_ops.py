@@ -33,7 +33,7 @@ class PreviewResult:
     # (it revokes their sessions and grants), so they are also in valid_users.
     blocked_users: list[str] = field(default_factory=list)
     # Users of a rotate-password run who have no database account
-    no_password_users: list[str] = field(default_factory=list)
+    users_without_database: list[str] = field(default_factory=list)
     errors: list[dict[str, Any]] = field(default_factory=list)
 
     @property
@@ -48,7 +48,7 @@ class PreviewResult:
             len(self.invalid_user_ids)
             + len(self.not_found_users)
             + len(self.multiple_users)
-            + len(self.no_password_users)
+            + len(self.users_without_database)
             + len(self.errors)
         )
 
@@ -138,7 +138,7 @@ def _process_resolved_user(
             return
 
         if operation == "rotate-password" and not _has_password(user_details):
-            result.no_password_users.append(resolved_user_id)
+            result.users_without_database.append(resolved_user_id)
             return
         _add_valid_user(resolved_user_id, user_details, result)
     except AuthenticationError:
@@ -295,7 +295,7 @@ def _display_preview_results(result: PreviewResult) -> None:
     _display_item_table(
         result.blocked_users, "⚠ Already blocked, will be processed again"
     )
-    _display_item_table(result.no_password_users, "⚠ No password, will be skipped")
+    _display_item_table(result.users_without_database, "⚠ No password, will be skipped")
     _display_item_table(result.not_found_users, "✗ Not found")
     _display_item_table(result.invalid_user_ids, "✗ Invalid user IDs")
     _display_multiple_users(result.multiple_users)

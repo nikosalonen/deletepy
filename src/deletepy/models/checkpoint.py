@@ -53,9 +53,9 @@ class ProcessingResults:
     revocation_incomplete: list[str] = field(default_factory=list)
     failed_users: list[str] = field(default_factory=list)
     # --rotate-password: the user was blocked or revoked, but has the old password
-    password_rotation_failed: list[str] = field(default_factory=list)
+    rotation_failed_users: list[str] = field(default_factory=list)
     # Password rotation: users without a database account have no password
-    no_password_users: list[str] = field(default_factory=list)
+    users_without_database: list[str] = field(default_factory=list)
     # check-unblocked: users who are not blocked
     unblocked_users: list[str] = field(default_factory=list)
     # unlink-social-ids: users found by the search, kept until they are changed
@@ -75,7 +75,7 @@ class ProcessingResults:
             self.failed_users
             or self.revocation_incomplete
             or self.force_otp_failed
-            or self.password_rotation_failed
+            or self.rotation_failed_users
             or self.failed_changes
         )
 

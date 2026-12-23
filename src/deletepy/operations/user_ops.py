@@ -80,8 +80,8 @@ _RESULT_LISTS = (
     "invalid_user_ids",
     "force_otp_failed",
     "force_otp_orphaned",
-    "password_rotation_failed",
-    "no_password_users",
+    "rotation_failed_users",
+    "users_without_database",
     "revocation_incomplete",
     "failed_users",
 )
@@ -1047,7 +1047,7 @@ def _finalize_batch_processing(
         operation,
         checkpoint.checkpoint_id,
         revocation_incomplete=results.revocation_incomplete,
-        password_rotation_failed=results.password_rotation_failed,
+        rotation_failed_users=results.rotation_failed_users,
     )
     _print_user_operation_summary(
         results.processed_count,
@@ -1061,7 +1061,7 @@ def _finalize_batch_processing(
     )
     _print_id_list(
         "Password not rotated",
-        results.no_password_users,
+        results.users_without_database,
         "these users have no database account, so they have no password",
     )
 
@@ -1079,7 +1079,7 @@ def _report_failed_users(
     operation: str,
     checkpoint_id: str,
     revocation_incomplete: list[str] | None = None,
-    password_rotation_failed: list[str] | None = None,
+    rotation_failed_users: list[str] | None = None,
 ) -> None:
     """List users who need another run and write them to a retry file.
 
@@ -1095,13 +1095,13 @@ def _report_failed_users(
         checkpoint_id: Checkpoint ID, used to give the retry file a unique name
         revocation_incomplete: Users who were blocked, but whose sessions or
             grants were not all revoked
-        password_rotation_failed: Users who still have their old password
+        rotation_failed_users: Users who still have their old password
     """
     revocation_incomplete = revocation_incomplete or []
-    password_rotation_failed = password_rotation_failed or []
+    rotation_failed_users = rotation_failed_users or []
     # A user can have several problems, but needs only one retry
     retry_ids = [
-        *dict.fromkeys(failed_users + revocation_incomplete + password_rotation_failed)
+        *dict.fromkeys(failed_users + revocation_incomplete + rotation_failed_users)
     ]
     if not retry_ids:
         return
@@ -1117,11 +1117,11 @@ def _report_failed_users(
             "these users are blocked, but some sessions or grants were not revoked:",
             revocation_incomplete,
         )
-    if password_rotation_failed:
+    if rotation_failed_users:
         _print_user_ids(
-            f"\nPassword rotation failed ({len(password_rotation_failed)}): "
+            f"\nPassword rotation failed ({len(rotation_failed_users)}): "
             "these users still have their old password:",
-            password_rotation_failed,
+            rotation_failed_users,
         )
 
     _write_retry_file(retry_ids, operation, checkpoint_id)
@@ -1226,7 +1226,7 @@ def _process_single_user(
 
     has_no_password = (
         operation == "rotate-password"
-        and resolved_user_id in results["no_password_users"]
+        and resolved_user_id in results["users_without_database"]
     )
     if has_no_password:
         results["skipped_count"] += 1
@@ -1360,7 +1360,7 @@ def _execute_user_operation(
         options: Operation modifiers (rotate_password, force_otp)
         results: Optional results dict for the summary. Gets force_otp outcomes
             ("force_otp_failed", "force_otp_orphaned"), password outcomes
-            ("password_rotation_failed", "no_password_users") and partly revoked
+            ("rotation_failed_users", "users_without_database") and partly revoked
             blocks ("revocation_incomplete"), so they are not only logged per user.
 
     Returns:
@@ -1391,9 +1391,9 @@ def _execute_user_operation(
         primary_ok = _run_primary_operation(operation, user_id, client, results)
 
     if rotation is PasswordRotation.NO_PASSWORD:
-        results.setdefault("no_password_users", []).append(user_id)
+        results.setdefault("users_without_database", []).append(user_id)
     elif rotation is PasswordRotation.FAILED and primary_ok:
-        results.setdefault("password_rotation_failed", []).append(user_id)
+        results.setdefault("rotation_failed_users", []).append(user_id)
 
     # Both force_otp quadrants that leave the operator with something to act on
     # are recorded. The fourth (primary failed, flag also failed) mutates

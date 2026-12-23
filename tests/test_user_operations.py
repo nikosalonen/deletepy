@@ -981,8 +981,8 @@ def test_summary_reports_cumulative_lists_not_session_lists(tmp_path):
     checkpoint.results.force_otp_orphaned = []
     checkpoint.results.failed_users = ["auth0|earlier-failed"]
     checkpoint.results.revocation_incomplete = ["auth0|earlier-partial"]
-    checkpoint.results.password_rotation_failed = ["auth0|earlier-password"]
-    checkpoint.results.no_password_users = []
+    checkpoint.results.rotation_failed_users = ["auth0|earlier-password"]
+    checkpoint.results.users_without_database = []
 
     # Empty tracking_state stands in for a resumed run whose own batches were clean.
     tracking_state = {
@@ -1009,7 +1009,7 @@ def test_summary_reports_cumulative_lists_not_session_lists(tmp_path):
         "block",
         checkpoint.checkpoint_id,
         revocation_incomplete=["auth0|earlier-partial"],
-        password_rotation_failed=["auth0|earlier-password"],
+        rotation_failed_users=["auth0|earlier-password"],
     )
 
 
