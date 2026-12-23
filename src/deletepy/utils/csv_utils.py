@@ -874,17 +874,25 @@ def _search_user_by_field(
 def _search_users_by_username(
     username: str, client: Auth0Client
 ) -> list[dict[str, Any]]:
-    """Find all users with a username.
+    """Find all users with exactly this username, ignoring case.
 
     Raises:
         UserLookupError: If the search failed
     """
-    result = client.search_users(f'username:"{username}"')
+    # A quote in the input would end the value and could add other search terms
+    escaped = username.replace("\\", "\\\\").replace('"', '\\"')
+    result = client.search_users(f'username:"{escaped}"')
     if not result.success or not isinstance(result.data, dict):
         raise UserLookupError(
             "lookup failed", result.error_message or "unreadable response"
         )
-    return cast(list[dict[str, Any]], result.data.get("users") or [])
+
+    # The result decides which user a later run changes, so check it here too
+    return [
+        user
+        for user in result.data.get("users") or []
+        if str(user.get("username") or "").lower() == username.lower()
+    ]
 
 
 def _extract_output_value(user_details: dict[str, Any], output_type: str) -> str | None:

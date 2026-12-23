@@ -12,7 +12,7 @@ from src.deletepy.utils.csv_utils import (
     find_best_column,
     write_identifiers_to_file,
 )
-from tests.fake_auth0 import FakeAuth0, make_user
+from tests.fake_auth0 import FakeAuth0, FakeResponse, make_user
 
 
 class TestFindBestColumn:
@@ -273,6 +273,36 @@ class TestConversionToUserIds:
     def test_unique_username_is_resolved(self, cli):
         cli.auth0 = FakeAuth0(make_user("auth0|1", username="jane"))
         cli.write("ids.csv", "username", "jane")
+
+        result = cli.run("cleanup-csv", "ids.csv", "dev")
+
+        assert result.exit_code == 0, result.output
+        assert self._cleaned(cli) == ["auth0|1"]
+
+    def test_username_cannot_change_the_search(self, cli):
+        cli.auth0 = FakeAuth0(make_user("auth0|admin", username="admin"))
+        crafted = 'x" OR username:"admin'
+        cli.write("ids.csv", "username", crafted)
+
+        result = cli.run("cleanup-csv", "ids.csv", "dev")
+
+        assert result.exit_code == 1
+        assert self._cleaned(cli) == [crafted]
+
+    def test_user_with_another_username_is_not_used(self, cli):
+        other = make_user("auth0|other", username="janet")
+        cli.auth0.intercept = lambda *_: FakeResponse(200, {"users": [other]})
+        cli.write("ids.csv", "username", "jane")
+
+        result = cli.run("cleanup-csv", "ids.csv", "dev")
+
+        assert result.exit_code == 1
+        assert self._cleaned(cli) == ["jane"]
+
+    def test_username_with_capitals_is_resolved(self, cli):
+        jane = make_user("auth0|1", username="jane")
+        cli.auth0.intercept = lambda *_: FakeResponse(200, {"users": [jane]})
+        cli.write("ids.csv", "username", "Jane")
 
         result = cli.run("cleanup-csv", "ids.csv", "dev")
 
