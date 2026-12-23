@@ -623,7 +623,10 @@ def _drop_unsaved_rows(checkpoint: Checkpoint, output_file: str) -> None:
         rows = list(csv.reader(io.StringIO(added, newline="")))
         # A full disk can cut off the last row, so its user is not readable
         complete_rows = rows if added.endswith("\n") else rows[:-1]
-        if {row[0] for row in complete_rows if row} <= set(checkpoint.remaining_items):
+        # The input is in one of the first two columns. For a last login export by
+        # user ID that is the second one, because the first has the user's email.
+        waiting = set(checkpoint.remaining_items)
+        if all(waiting.intersection(row[:2]) for row in complete_rows if row):
             csvfile.truncate(saved_size)
             print_info(f"Removed {len(rows)} unsaved rows, to export them again")
             return

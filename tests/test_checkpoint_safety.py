@@ -347,12 +347,24 @@ def test_resuming_a_finished_checkpoint_fails(two_users):
     assert "completed" in result.output
 
 
-@pytest.fixture(params=[("export-last-login", "email"), ("fetch-emails", "user_id")])
+@pytest.fixture(
+    params=[
+        ("export-last-login", "email"),
+        ("export-last-login", "user_id"),
+        ("fetch-emails", "user_id"),
+    ],
+    ids="-by-".join,
+)
 def stopped_export(request, cli, monkeypatch):
     """An export whose saves fail after the CSV got a batch more than the checkpoint."""
     command, column = request.param
     cli.auth0 = FakeAuth0(*(make_user(f"auth0|{n}") for n in range(250)))
-    cli.write("u.txt", *(user[column] for user in cli.auth0.users.values()))
+    lines = [user[column] for user in cli.auth0.users.values()]
+    for n in (75, 150):  # in the unsaved batch, whatever the batch size
+        lines[n] = {"email": f"gone{n}@example.com", "user_id": f"auth0|gone{n}"}[
+            column
+        ]
+    cli.write("u.txt", *lines)
     with monkeypatch.context() as patch:
         _fail_saves(patch, after=2)  # before the export, and after batch 1
         assert cli.run(command, "u.txt").exit_code == 1
