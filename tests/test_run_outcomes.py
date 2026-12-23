@@ -537,6 +537,8 @@ class TestSocialUnlink:
         cli.run("checkpoint", "resume", _saved(cli)["checkpoint_id"])
 
         assert "facebook|1" in cli.auth0.users
+        left = cli.auth0.users["facebook|1"]["identities"]
+        assert [(i["provider"], i["user_id"]) for i in left] == [("google-oauth2", "9")]
         assert "facebook|2" not in cli.auth0.users
 
     def test_failed_check_on_resume_keeps_the_user_for_the_next_resume(self, cli):
