@@ -5,13 +5,19 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..core.auth0_client import Auth0Client
+from ..core.exceptions import AuthenticationError, UserLookupError
 from ..models.checkpoint import (
     Checkpoint,
     CheckpointStatus,
     OperationType,
+    ProcessingResults,
 )
 from ..utils.checkpoint_manager import CheckpointManager
-from ..utils.checkpoint_utils import CheckpointConfig, load_or_create_checkpoint
+from ..utils.checkpoint_utils import (
+    CheckpointConfig,
+    load_or_create_checkpoint,
+    save_checkpoint_or_stop,
+)
 from ..utils.checkpoint_utils import handle_checkpoint_error as _handle_checkpoint_error
 from ..utils.checkpoint_utils import (
     handle_checkpoint_interruption as _handle_checkpoint_interruption,
@@ -22,10 +28,15 @@ from ..utils.display_utils import (
     live_progress,
     shutdown_requested,
 )
+from ..utils.logging_utils import user_output
 from ..utils.output import print_error, print_info, print_success, print_warning
 from ..utils.url_utils import secure_url_encode
 from ..utils.validators import SecurityValidator
-from .user_ops import delete_user, unlink_user_identity
+from .user_ops import delete_user, get_user_details, unlink_user_identity
+
+# Provider of every database (username and password) identity, whatever the
+# connection is named. These are never social identities.
+_DATABASE_PROVIDER = "auth0"
 
 
 @dataclass
@@ -118,11 +129,18 @@ def categorize_users(
             reason = (
                 "Main identity (protected)"
                 if not auto_delete
-                else "Database main identity"
+                else _database_reason(user)
             )
             auth0_main_protected.append(_create_user_record(user, reason))
 
     return users_to_delete, identities_to_unlink, auth0_main_protected
+
+
+def _database_reason(user: dict[str, Any]) -> str:
+    """Say which database identity protects the user."""
+    if _has_database_main_identity(user.get("identities", [])):
+        return "Database main identity"
+    return "The ID belongs to a database identity"
 
 
 def _determine_user_category(user: dict[str, Any], auto_delete: bool) -> str:
@@ -141,10 +159,17 @@ def _determine_user_category(user: dict[str, Any], auto_delete: bool) -> str:
     if not identities or not social_id:
         return "skip"
 
-    matching_identity = _find_matching_identity(identities, social_id)
+    matching_identity = _find_matching_identity(
+        identities, social_id, user.get("social_provider")
+    )
     # Without a provider there is no safe unlink path, so leave the user alone
     if not matching_identity or not matching_identity.get("provider"):
         return "skip"
+
+    # The ID can also be the ID of a database account. That is never the
+    # social identity this command is about, so don't delete or unlink it.
+    if matching_identity["provider"] == _DATABASE_PROVIDER:
+        return "protected"
 
     if _is_main_identity(identities):
         # Only one identity - this is the main identity
@@ -157,21 +182,27 @@ def _determine_user_category(user: dict[str, Any], auto_delete: bool) -> str:
 
 
 def _find_matching_identity(
-    identities: list[dict[str, Any]], social_id: str
+    identities: list[dict[str, Any]], social_id: str, provider: str | None = None
 ) -> dict[str, Any] | None:
     """Find the identity matching the given social ID.
 
     Args:
         identities: List of user identities
         social_id: Social media ID to match
+        provider: Only match identities of this provider, or None for any
 
     Returns:
-        dict | None: Matching identity or None if not found
+        dict | None: Matching identity or None if not found. A database
+        identity is returned only if no social one matches.
     """
-    for identity in identities:
-        if identity.get("user_id") == social_id:
-            return identity
-    return None
+    matches = [
+        identity
+        for identity in identities
+        if identity.get("user_id") == social_id
+        and (provider is None or identity.get("provider") == provider)
+    ]
+    social = [i for i in matches if i.get("provider") != _DATABASE_PROVIDER]
+    return next(iter(social or matches), None)
 
 
 def _is_main_identity(identities: list[dict[str, Any]]) -> bool:
@@ -203,7 +234,7 @@ def _has_database_main_identity(identities: list[dict[str, Any]]) -> bool:
         return False
     main_identity = identities[0]
     return (
-        main_identity.get("provider") == "auth0"
+        main_identity.get("provider") == _DATABASE_PROVIDER
         and main_identity.get("isSocial", False) is False
     )
 
@@ -220,7 +251,9 @@ def _create_user_record(user: dict[str, Any], reason: str) -> dict[str, str]:
     """
     identities = user.get("identities", [])
     social_id = user.get("social_id", "")
-    matching_identity = _find_matching_identity(identities, social_id)
+    matching_identity = _find_matching_identity(
+        identities, social_id, user.get("social_provider")
+    )
     # The unlink endpoint and the detached user ID both use the provider
     # (e.g. "google-oauth2"), which differs from a renamed connection's name.
     matching_provider = (
@@ -260,6 +293,7 @@ def _display_search_results(
     _print_not_found_ids(not_found_ids)
     _print_category_counts(users_to_delete, identities_to_unlink, auth0_main_protected)
     _print_category_details(users_to_delete, identities_to_unlink, auth0_main_protected)
+    warn_about_shared_ids(users_to_delete + identities_to_unlink)
 
 
 def _print_search_summary(
@@ -272,13 +306,10 @@ def _print_search_summary(
         found_users: All users found with any of the social IDs
         not_found_ids: Social IDs that were not found
     """
-    print_info("\nSearch Results Summary:", operation="social_search_summary")
-    print_info(f"Total social IDs searched: {total_ids}", total_ids=total_ids)
-    print_info(f"Users found: {len(found_users)}", users_found=len(found_users))
-    print_info(
-        f"Social IDs not found: {len(not_found_ids)}",
-        not_found_count=len(not_found_ids),
-    )
+    user_output("\nSearch Results Summary:", style="header")
+    user_output(f"Total social IDs searched: {total_ids}")
+    user_output(f"Users found: {len(found_users)}")
+    user_output(f"Social IDs not found: {len(not_found_ids)}")
 
 
 def _print_not_found_ids(not_found_ids: list[str]) -> None:
@@ -288,9 +319,9 @@ def _print_not_found_ids(not_found_ids: list[str]) -> None:
         not_found_ids: Social IDs that were not found
     """
     if not_found_ids:
-        print_warning("\nSocial IDs not found:", count=len(not_found_ids))
+        user_output("\nSocial IDs not found:", style="warning")
         for social_id in not_found_ids:
-            print_info(f"  {social_id}", social_id=social_id, status="not_found")
+            user_output(f"  {social_id}")
 
 
 def _print_category_counts(
@@ -305,18 +336,10 @@ def _print_category_counts(
         identities_to_unlink: Users where identities will be unlinked
         auth0_main_protected: Users that are protected from deletion
     """
-    print_info("\nUser Categories:", operation="categorization")
-    print_info(
-        f"  Users to delete: {len(users_to_delete)}", delete_count=len(users_to_delete)
-    )
-    print_info(
-        f"  Identities to unlink: {len(identities_to_unlink)}",
-        unlink_count=len(identities_to_unlink),
-    )
-    print_info(
-        f"  Protected users: {len(auth0_main_protected)}",
-        protected_count=len(auth0_main_protected),
-    )
+    user_output("\nUser Categories:", style="header")
+    user_output(f"  Users to delete: {len(users_to_delete)}")
+    user_output(f"  Identities to unlink: {len(identities_to_unlink)}")
+    user_output(f"  Protected users: {len(auth0_main_protected)}")
 
 
 def _print_category_details(
@@ -331,45 +354,48 @@ def _print_category_details(
         identities_to_unlink: Users where identities will be unlinked
         auth0_main_protected: Users that are protected from deletion
     """
-    if users_to_delete:
-        _print_user_list("\nUsers that will be deleted:", users_to_delete, "delete")
-
-    if identities_to_unlink:
-        _print_user_list(
-            "\nUsers where identities will be unlinked:", identities_to_unlink, "unlink"
-        )
-
-    if auth0_main_protected:
-        _print_user_list(
-            "\nProtected users (database main identity) are skipped. "
-            "Their social identity stays linked:",
-            auth0_main_protected,
-            "protected",
-            warn=True,
-        )
+    _print_user_list("\nUsers that will be deleted:", users_to_delete)
+    _print_user_list("\nUsers where identities will be unlinked:", identities_to_unlink)
+    _print_user_list(
+        "\nProtected users (database account) are skipped. "
+        "Their identities stay as they are:",
+        auth0_main_protected,
+    )
 
 
-def _print_user_list(
-    header: str, user_list: list[dict[str, Any]], action: str, warn: bool = False
-) -> None:
-    """Print a formatted list of users.
+def _print_user_list(header: str, user_list: list[dict[str, Any]]) -> None:
+    """Print a header and one line per user. Prints nothing for an empty list."""
+    if not user_list:
+        return
+    user_output(header, style="warning")
+    for user in user_list:
+        user_output(f"  {user['user_id']} ({user['email']}) - {user['reason']}")
+
+
+def warn_about_shared_ids(user_records: list[dict[str, Any]]) -> None:
+    """Warn when one social ID matched accounts at more than one provider.
+
+    Providers hand out IDs independently, so the same short number can belong
+    to different people at different providers.
 
     Args:
-        header: Header text for the list
-        user_list: List of user records to print
-        action: Action type for logging context
-        warn: Print the header as a warning instead of info
+        user_records: Users that would be deleted or unlinked
     """
-    show_header = print_warning if warn else print_info
-    show_header(header, count=len(user_list))
-    for user in user_list:
-        print_info(
-            f"  {user['user_id']} ({user['email']}) - {user['reason']}",
-            user_id=user["user_id"],
-            email=user["email"],
-            reason=user["reason"],
-            action=action,
+    providers_by_id: dict[str, set[str]] = {}
+    for user in user_records:
+        providers_by_id.setdefault(user["social_id"], set()).add(
+            user["matching_provider"]
         )
+    shared = {i: names for i, names in providers_by_id.items() if len(names) > 1}
+    if not shared:
+        return
+    user_output(
+        "\nThese IDs exist at several providers, so they may belong to different "
+        "people. Use --provider to pick one:",
+        style="warning",
+    )
+    for social_id, names in shared.items():
+        user_output(f"  {social_id}: {', '.join(sorted(names))}")
 
 
 def _handle_auto_delete_operations(
@@ -378,7 +404,7 @@ def _handle_auto_delete_operations(
     client: Auth0Client,
     env: str = "dev",
     auto_delete: bool = True,
-) -> None:
+) -> list[str] | None:
     """Handle automatic deletion and unlinking operations.
 
     Args:
@@ -387,20 +413,24 @@ def _handle_auto_delete_operations(
         client: Auth0 API client
         env: Environment (dev/prod) for confirmation prompts
         auto_delete: Whether to perform automatic operations
+
+    Returns:
+        list[str] | None: One line for each delete, unlink or cleanup that
+        failed, or None if the user declined the production prompt
     """
     total_operations = len(users_to_delete) + len(identities_to_unlink)
 
     if total_operations == 0:
         # Not a success message: protected users may still have the social
         # identity linked.
-        print_info("\nNo users to delete or unlink.", operation="auto_delete")
-        return
+        user_output("\nNo users to delete or unlink.")
+        return []
 
     if auto_delete:
         if env != "dev" and not _confirm_unlink_in_production(
             client, len(users_to_delete), len(identities_to_unlink)
         ):
-            return
+            return None
 
         deletion_results = _handle_user_deletions(users_to_delete, client)
         unlinking_results = _handle_identity_unlinking(identities_to_unlink, client)
@@ -408,11 +438,12 @@ def _handle_auto_delete_operations(
         _print_operations_summary(
             deletion_results, unlinking_results, users_to_delete, identities_to_unlink
         )
+        return [*deletion_results["failures"], *unlinking_results["failures"]]
 
-    elif total_operations > 0 and not auto_delete:
-        _print_disabled_operations_notice(
-            total_operations, users_to_delete, identities_to_unlink
-        )
+    _print_disabled_operations_notice(
+        total_operations, users_to_delete, identities_to_unlink
+    )
+    return []
 
 
 def _confirm_unlink_in_production(
@@ -452,7 +483,7 @@ def _confirm_unlink_in_production(
 
 def _handle_user_deletions(
     users_to_delete: list[dict[str, Any]], client: Auth0Client
-) -> dict[str, int]:
+) -> dict[str, Any]:
     """Handle deletion of users marked for deletion.
 
     Args:
@@ -460,13 +491,18 @@ def _handle_user_deletions(
         client: Auth0 API client
 
     Returns:
-        dict: Results with deleted_count and failed_deletions
+        dict: Results with deleted_count, already_deleted, failed_deletions
+        and failures (one line for each user that was not deleted)
     """
-    deleted_count = 0
-    failed_deletions = 0
+    results: dict[str, Any] = {
+        "deleted_count": 0,
+        "already_deleted": 0,
+        "failed_deletions": 0,
+        "failures": [],
+    }
 
     if not users_to_delete:
-        return {"deleted_count": 0, "failed_deletions": 0}
+        return results
 
     print_info(
         f"\nDeleting {len(users_to_delete)} users...",
@@ -479,31 +515,53 @@ def _handle_user_deletions(
             if shutdown_requested():
                 break
 
-            if _delete_user_or_report(user["user_id"], client):
-                deleted_count += 1
-            else:
-                failed_deletions += 1
-
+            _delete_if_unchanged(user, client, results)
             advance()
-    return {"deleted_count": deleted_count, "failed_deletions": failed_deletions}
+    return results
 
 
-def _delete_user_or_report(user_id: str, client: Auth0Client) -> bool:
-    """Delete a user, turning a rejected user ID into a reported failure."""
+def _delete_if_unchanged(
+    user: dict[str, Any], client: Auth0Client, results: dict[str, Any]
+) -> None:
+    """Delete a user, unless they no longer qualify for it.
+
+    The search result can be hours old in a large run. A user who has linked
+    another identity since then must keep their account.
+
+    Args:
+        user: User record from the search
+        client: Auth0 API client
+        results: Results dictionary to update
+    """
+    user_id = user["user_id"]
     try:
-        return delete_user(user_id, client)
-    except ValueError as e:
-        print_error(
-            f"Cannot delete user {user_id}: {e}",
-            user_id=user_id,
-            operation="delete_users",
-        )
-        return False
+        current = get_user_details(user_id, client)
+        if current is None:
+            results["already_deleted"] += 1
+            return
+        current["social_id"] = user["social_id"]
+        current["social_provider"] = user["matching_provider"]
+        if _determine_user_category(current, auto_delete=True) != "delete":
+            problem = "not deleted, its identities no longer match the search result"
+        elif delete_user(user_id, client):
+            results["deleted_count"] += 1
+            return
+        else:
+            problem = "not deleted"
+    except (UserLookupError, ValueError) as e:
+        problem = f"not deleted ({e})"
+    _record_failure(results, "failed_deletions", f"{user_id}: {problem}")
+
+
+def _record_failure(results: dict[str, Any], counter: str, line: str) -> None:
+    """Count a failed change, and keep a line that says what is left to do."""
+    results[counter] += 1
+    results["failures"].append(line)
 
 
 def _handle_identity_unlinking(
     identities_to_unlink: list[dict[str, Any]], client: Auth0Client
-) -> dict[str, int]:
+) -> dict[str, Any]:
     """Handle unlinking of identities and cleanup of orphaned users.
 
     Detached users created by Auth0 when a secondary identity is unlinked are
@@ -517,14 +575,15 @@ def _handle_identity_unlinking(
         client: Auth0 API client
 
     Returns:
-        dict: Results with counts for various operations
+        dict: Counts, and failures (one line per change that did not succeed)
     """
-    results = {
+    results: dict[str, Any] = {
         "unlinked_count": 0,
         "failed_unlinks": 0,
         "orphaned_users_deleted": 0,
         "orphaned_users_failed": 0,
         "orphaned_users_lookup_failed": 0,
+        "failures": [],
     }
 
     if not identities_to_unlink:
@@ -555,7 +614,7 @@ def _handle_identity_unlinking(
 def _process_single_identity_unlink(
     user: dict[str, Any],
     client: Auth0Client,
-    results: dict[str, int],
+    results: dict[str, Any],
     detached_targets: list[tuple[str, str]],
 ) -> None:
     """Process unlinking of a single identity.
@@ -573,6 +632,7 @@ def _process_single_identity_unlink(
     """
     provider = user["matching_provider"]
     social_id = user["social_id"]
+    failure = f"{user['user_id']}: {provider} identity {social_id} not unlinked"
     try:
         success = unlink_user_identity(user["user_id"], provider, social_id, client)
         if success:
@@ -586,7 +646,9 @@ def _process_single_identity_unlink(
             if f"{provider}|{social_id}" != user["user_id"]:
                 detached_targets.append((provider, social_id))
         else:
-            results["failed_unlinks"] += 1
+            _record_failure(results, "failed_unlinks", failure)
+    except AuthenticationError:
+        raise
     except Exception as e:
         print_error(
             f"\nFailed to unlink identity {user['social_id']} from user {user['user_id']}: {e}",
@@ -594,11 +656,11 @@ def _process_single_identity_unlink(
             social_id=user["social_id"],
             operation="unlink_identity",
         )
-        results["failed_unlinks"] += 1
+        _record_failure(results, "failed_unlinks", failure)
 
 
 def _delete_orphaned_user_if_empty(
-    user_id: str, client: Auth0Client, results: dict[str, int]
+    user_id: str, client: Auth0Client, results: dict[str, Any]
 ) -> None:
     """Delete the original user if no identities remain after unlinking.
 
@@ -615,14 +677,18 @@ def _delete_orphaned_user_if_empty(
         # Lookup itself failed — we cannot tell whether the user is now
         # orphaned. Surface this distinctly from a delete failure so the
         # operator knows cleanup is incomplete and may need a re-run.
-        results["orphaned_users_lookup_failed"] += 1
+        _record_failure(
+            results,
+            "orphaned_users_lookup_failed",
+            f"{user_id}: unlinked, but could not check if any identity is left",
+        )
         return
     if remaining_identities == 0:
         _delete_orphaned_user(user_id, client, results)
 
 
 def _delete_orphaned_user(
-    user_id: str, client: Auth0Client, results: dict[str, int]
+    user_id: str, client: Auth0Client, results: dict[str, Any]
 ) -> None:
     """Delete a user that has no remaining identities.
 
@@ -639,13 +705,17 @@ def _delete_orphaned_user(
     if delete_user(user_id, client):
         results["orphaned_users_deleted"] += 1
     else:
-        results["orphaned_users_failed"] += 1
+        _record_failure(
+            results,
+            "orphaned_users_failed",
+            f"{user_id}: has no identities left, but was not deleted",
+        )
 
 
 def _sweep_detached_social_users(
     detached_targets: list[tuple[str, str]],
     client: Auth0Client,
-    results: dict[str, int],
+    results: dict[str, Any],
 ) -> None:
     """Delete detached user accounts produced by identity unlinking.
 
@@ -693,7 +763,7 @@ def _lookup_and_delete_detached_user(
     provider: str,
     social_id: str,
     client: Auth0Client,
-    results: dict[str, int],
+    results: dict[str, Any],
 ) -> None:
     """Look up a detached user by constructed user_id and delete if present.
 
@@ -704,6 +774,7 @@ def _lookup_and_delete_detached_user(
         results: Results dictionary to update
     """
     user_id = f"{provider}|{social_id}"
+    unknown = f"{user_id}: could not check if this detached account still exists"
     try:
         encoded_id = secure_url_encode(user_id, "user ID")
     except ValueError as e:
@@ -713,7 +784,7 @@ def _lookup_and_delete_detached_user(
             user_id=user_id,
             operation="lookup_detached_user",
         )
-        results["orphaned_users_lookup_failed"] += 1
+        _record_failure(results, "orphaned_users_lookup_failed", unknown)
         return
     result = client.get_user(encoded_id)
 
@@ -721,16 +792,15 @@ def _lookup_and_delete_detached_user(
         if delete_user(user_id, client):
             results["orphaned_users_deleted"] += 1
         else:
-            results["orphaned_users_failed"] += 1
+            line = f"{user_id}: detached account not deleted"
+            _record_failure(results, "orphaned_users_failed", line)
         return
 
     if result.status_code == 404:
         return
 
-    # Non-404 lookup failure: bucketed separately from delete failures because
-    # the user's actual state is unknown (token expiry, exhausted 429 retries,
-    # 5xx, transport errors). Auth0Client retries 429/idempotent-5xx
-    # internally; reaching here means those retries were exhausted.
+    # Counted apart from delete failures, because the user's state is unknown.
+    # The client has already retried 429 and 5xx answers.
     error_detail = result.error_message or f"HTTP {result.status_code}"
     print_error(
         f"Error looking up detached user {user_id}: {error_detail}",
@@ -738,12 +808,12 @@ def _lookup_and_delete_detached_user(
         social_id=social_id,
         operation="lookup_detached_user",
     )
-    results["orphaned_users_lookup_failed"] += 1
+    _record_failure(results, "orphaned_users_lookup_failed", unknown)
 
 
 def _print_operations_summary(
-    deletion_results: dict[str, int],
-    unlinking_results: dict[str, int],
+    deletion_results: dict[str, Any],
+    unlinking_results: dict[str, Any],
     users_to_delete: list[dict[str, Any]],
     identities_to_unlink: list[dict[str, Any]],
 ) -> None:
@@ -755,48 +825,34 @@ def _print_operations_summary(
         users_to_delete: Original list of users to delete
         identities_to_unlink: Original list of identities to unlink
     """
-    print_success("\nOperations Summary:", operation="operations_summary")
+    user_output("\nOperations Summary:", style="header")
 
     if users_to_delete:
-        print_info(
-            f"Users deleted: {deletion_results['deleted_count']}",
-            deleted_count=deletion_results["deleted_count"],
-        )
-        print_info(
-            f"Failed deletions: {deletion_results['failed_deletions']}",
-            failed_deletions=deletion_results["failed_deletions"],
-        )
+        user_output(f"Users deleted: {deletion_results['deleted_count']}")
+        user_output(f"Failed deletions: {deletion_results['failed_deletions']}")
+        if deletion_results["already_deleted"]:
+            user_output(f"Already deleted: {deletion_results['already_deleted']}")
 
     if identities_to_unlink:
-        print_info(
-            f"Identities unlinked: {unlinking_results['unlinked_count']}",
-            unlinked_count=unlinking_results["unlinked_count"],
-        )
-        print_info(
-            f"Failed unlinks: {unlinking_results['failed_unlinks']}",
-            failed_unlinks=unlinking_results["failed_unlinks"],
-        )
+        user_output(f"Identities unlinked: {unlinking_results['unlinked_count']}")
+        user_output(f"Failed unlinks: {unlinking_results['failed_unlinks']}")
 
-        if unlinking_results["orphaned_users_deleted"] > 0:
-            print_info(
-                f"Orphaned users deleted: {unlinking_results['orphaned_users_deleted']}",
-                orphaned_users_deleted=unlinking_results["orphaned_users_deleted"],
-            )
+        for key, label in (
+            ("orphaned_users_deleted", "Orphaned users deleted"),
+            ("orphaned_users_failed", "Failed orphaned user deletions"),
+            (
+                "orphaned_users_lookup_failed",
+                "Orphaned user lookups failed (state unknown, re-run recommended)",
+            ),
+        ):
+            if unlinking_results.get(key, 0) > 0:
+                user_output(f"{label}: {unlinking_results[key]}")
 
-        if unlinking_results["orphaned_users_failed"] > 0:
-            print_info(
-                f"Failed orphaned user deletions: {unlinking_results['orphaned_users_failed']}",
-                orphaned_users_failed=unlinking_results["orphaned_users_failed"],
-            )
-
-        if unlinking_results.get("orphaned_users_lookup_failed", 0) > 0:
-            print_warning(
-                "Orphaned user lookups failed (state unknown, re-run recommended): "
-                f"{unlinking_results['orphaned_users_lookup_failed']}",
-                orphaned_users_lookup_failed=unlinking_results[
-                    "orphaned_users_lookup_failed"
-                ],
-            )
+    failures = deletion_results["failures"] + unlinking_results["failures"]
+    if failures:
+        user_output(f"\nFailed changes ({len(failures)}):", style="error")
+        for line in failures:
+            user_output(f"  {line}")
 
 
 def _print_disabled_operations_notice(
@@ -811,19 +867,12 @@ def _print_disabled_operations_notice(
         users_to_delete: Users that would be deleted
         identities_to_unlink: Identities that would be unlinked
     """
-    print_warning(
+    user_output(
         f"\nNote: {total_operations} operations found, but auto_delete is disabled.",
-        total_operations=total_operations,
-        auto_delete=False,
+        style="warning",
     )
-    print_info(
-        f"- {len(users_to_delete)} users would be deleted",
-        delete_count=len(users_to_delete),
-    )
-    print_info(
-        f"- {len(identities_to_unlink)} identities would be unlinked",
-        unlink_count=len(identities_to_unlink),
-    )
+    user_output(f"- {len(users_to_delete)} users would be deleted")
+    user_output(f"- {len(identities_to_unlink)} identities would be unlinked")
 
 
 def _get_user_identity_count(user_id: str, client: Auth0Client) -> int | None:
@@ -834,7 +883,9 @@ def _get_user_identity_count(user_id: str, client: Auth0Client) -> int | None:
         client: Auth0 API client
 
     Returns:
-        int: Number of identities for the user, or None on API failure
+        int: Number of identities for the user, or None if it is unknown,
+        because the request failed or the response has no identities list. The
+        caller deletes users with 0 identities, so unknown must never be 0.
     """
     encoded_id = secure_url_encode(user_id, "user ID")
     result = client.get_user(encoded_id)
@@ -849,8 +900,15 @@ def _get_user_identity_count(user_id: str, client: Auth0Client) -> int | None:
         return None
 
     user_data = result.data if isinstance(result.data, dict) else {}
-    identities = user_data.get("identities", [])
-    return len(identities) if isinstance(identities, list) else 0
+    identities = user_data.get("identities")
+    if not isinstance(identities, list):
+        print_error(
+            f"Auth0 returned no identities list for {user_id}, so the user is kept",
+            user_id=user_id,
+            operation="get_user_identity_count",
+        )
+        return None
+    return len(identities)
 
 
 def _execute_batch_processing_loop(
@@ -858,7 +916,7 @@ def _execute_batch_processing_loop(
     batch_size: int,
     checkpoint: Checkpoint,
     checkpoint_manager: CheckpointManager,
-    batch_processor_func: Callable[..., dict[str, int]],
+    batch_processor_func: Callable[..., dict[str, Any]],
     operation_name: str,
     *processor_args: Any,
 ) -> str | None:
@@ -907,7 +965,7 @@ def _execute_batch_processing_loop(
         )
 
         # Save checkpoint after each batch
-        checkpoint_manager.save_checkpoint(checkpoint)
+        save_checkpoint_or_stop(checkpoint_manager, checkpoint)
 
     return None  # Completed successfully
 
@@ -915,7 +973,7 @@ def _execute_batch_processing_loop(
 def _process_batch_items_with_checkpoints(
     checkpoint: Checkpoint,
     checkpoint_manager: CheckpointManager,
-    batch_processor_func: Callable[..., dict[str, int]],
+    batch_processor_func: Callable[..., dict[str, Any]],
     operation_name: str,
     *processor_args: Any,
 ) -> str | None:
@@ -974,7 +1032,7 @@ def _finalize_checkpoint_completion(
         operation_name: Name of the operation for logging
     """
     checkpoint.status = CheckpointStatus.COMPLETED
-    checkpoint_manager.save_checkpoint(checkpoint)
+    save_checkpoint_or_stop(checkpoint_manager, checkpoint)
     print_success(f"{operation_name} completed! Checkpoint: {checkpoint.checkpoint_id}")
 
 
@@ -998,6 +1056,7 @@ def _setup_checkpoint_operation_from_config(
         env=exec_config.config.env,
         auto_delete=exec_config.auto_delete,
         operation_name=exec_config.operation_name,
+        additional_params=exec_config.processing_config.custom_params,
     )
 
     result = load_or_create_checkpoint(
@@ -1130,6 +1189,7 @@ def find_users_by_social_media_ids_with_checkpoints(
     social_ids: list[str],
     config: CheckpointOperationConfig,
     auto_delete: bool = True,
+    provider: str | None = None,
 ) -> str | None:
     """Find Auth0 users with social media IDs and optionally delete them with checkpointing.
 
@@ -1137,6 +1197,8 @@ def find_users_by_social_media_ids_with_checkpoints(
         social_ids: List of social media IDs to search for
         config: Configuration for checkpoint operations (token, base_url, env, etc.)
         auto_delete: Whether to automatically delete users with main identity matches
+        provider: Only match identities of this provider (e.g. "facebook").
+            Saved in the checkpoint, and the saved value is used on resume.
 
     Returns:
         Optional[str]: Checkpoint ID if operation was checkpointed, None if completed
@@ -1148,64 +1210,58 @@ def find_users_by_social_media_ids_with_checkpoints(
         process_func=_process_social_search_with_checkpoints,
         operation_name="social_unlink",
         auto_delete=auto_delete,
-        processing_config=ProcessingConfig(),
+        processing_config=ProcessingConfig(custom_params={"provider": provider}),
     )
 
 
 def _process_social_search_batch(
-    batch_social_ids: list[str],
-    client: Auth0Client,
-    accumulator: dict[str, list[Any]],
-) -> dict[str, int]:
-    """Process a batch of social IDs and update accumulator.
+    batch_social_ids: list[str], client: Auth0Client, provider: str | None
+) -> dict[str, Any]:
+    """Search a batch of social IDs.
 
     Args:
         batch_social_ids: Batch of social IDs to process
         client: Auth0 API client
-        accumulator: Results accumulator to update
+        provider: Only match identities of this provider, or None for any
 
     Returns:
-        Dict[str, int]: Batch processing results
+        dict: Results to merge into the checkpoint
     """
-    found_users, not_found_ids = search_batch_social_ids(batch_social_ids, client)
-    accumulator["found_users"].extend(found_users)
-    accumulator["not_found_ids"].extend(not_found_ids)
-    return {"processed_count": len(batch_social_ids)}
-
-
-def _handle_social_search_completion(
-    results_accumulator: dict[str, list[Any]],
-    checkpoint: Checkpoint,
-    client: Auth0Client,
-    env: str,
-    auto_delete: bool,
-) -> None:
-    """Handle completion of social search with results processing.
-
-    Args:
-        results_accumulator: Accumulated search results
-        checkpoint: Checkpoint being processed
-        client: Auth0 API client
-        env: Environment name
-        auto_delete: Whether auto-delete is enabled
-    """
-    found_users = results_accumulator["found_users"]
-    not_found_ids = results_accumulator["not_found_ids"]
-
-    _process_final_social_search_results(
-        found_users, not_found_ids, checkpoint, client, auto_delete
+    found_users, not_found_ids, failed_ids = search_batch_social_ids(
+        batch_social_ids, client, provider
     )
+    return {
+        "processed_count": len(batch_social_ids) - len(failed_ids),
+        "error_count": len(failed_ids),
+        "found_users": [_user_to_save(user) for user in found_users],
+        "not_found_users": not_found_ids,
+        "failed_users": failed_ids,
+    }
+
+
+def _user_to_save(user: dict[str, Any]) -> dict[str, Any]:
+    """Keep only the fields the unlink needs, not the user's whole profile."""
+    identity_keys = ("provider", "user_id", "connection", "isSocial")
+    return {
+        "user_id": user.get("user_id", ""),
+        "email": user.get("email", ""),
+        "social_id": user["social_id"],
+        "social_provider": user.get("social_provider"),
+        "identities": [
+            {key: identity[key] for key in identity_keys if key in identity}
+            for identity in user.get("identities", [])
+        ],
+    }
 
 
 def _process_social_search_with_checkpoints(
     checkpoint: Checkpoint,
     client: Auth0Client,
-    env: str,
     auto_delete: bool,
     checkpoint_manager: CheckpointManager,
     **_kwargs: Any,
 ) -> str | None:
-    """Process social search operation with checkpointing support.
+    """Look up every social ID, then delete or unlink the users that were found.
 
     Called via _execute_with_checkpoints which unpacks ProcessingConfig params
     as keyword arguments. Unused params are absorbed by **_kwargs.
@@ -1213,7 +1269,6 @@ def _process_social_search_with_checkpoints(
     Args:
         checkpoint: Checkpoint to process
         client: Auth0 API client
-        env: Environment
         auto_delete: Whether to auto-delete users
         checkpoint_manager: Checkpoint manager instance
         **_kwargs: Additional params from ProcessingConfig (unused by this operation)
@@ -1221,67 +1276,180 @@ def _process_social_search_with_checkpoints(
     Returns:
         Optional[str]: Checkpoint ID if operation was interrupted, None if completed
     """
-    # Initialize accumulator for results
-    results_accumulator: dict[str, list[Any]] = {"found_users": [], "not_found_ids": []}
+    if not checkpoint.changes_pending:
+        # An older version saved which IDs were searched, but not the users it
+        # found, so those IDs are searched again. A new run has none.
+        checkpoint.start_over()
+        checkpoint.changes_pending = True
+    results = checkpoint.results
+    saved_count = len(results.found_users)
 
-    # Process batches using common batch processing logic
-    result = _process_batch_items_with_checkpoints(
+    stopped_id = _execute_batch_processing_loop(
+        checkpoint.remaining_items.copy(),
+        checkpoint.progress.batch_size,
         checkpoint,
         checkpoint_manager,
         _process_social_search_batch,
         "Social search",
         client,
-        results_accumulator,
+        (checkpoint.config.additional_params or {}).get("provider"),
+    )
+    if stopped_id is not None:
+        return stopped_id
+
+    # Users found by an earlier session may have changed since then
+    found_users, unchecked_users = _look_up_saved_users(
+        results.found_users[:saved_count], client
+    )
+    found_users += results.found_users[saved_count:]
+    failures = _change_found_users(found_users, checkpoint, client, auto_delete)
+    return _finish_social_unlink(
+        failures, unchecked_users, checkpoint, checkpoint_manager
     )
 
-    # If operation was interrupted, return checkpoint ID
-    if result is not None:
-        return result
 
-    # Handle completion by processing final results
-    _handle_social_search_completion(
-        results_accumulator, checkpoint, client, env, auto_delete
+def _finish_social_unlink(
+    failures: list[str] | None,
+    unchecked_users: list[dict[str, Any]],
+    checkpoint: Checkpoint,
+    checkpoint_manager: CheckpointManager,
+) -> str | None:
+    """Save the outcome of the changes.
+
+    Args:
+        failures: One line per failed change, or None if the user declined
+        unchecked_users: Saved users whose lookup failed, so nothing was changed
+        checkpoint: Checkpoint to update
+        checkpoint_manager: Checkpoint manager instance
+
+    Returns:
+        Optional[str]: Checkpoint ID if users are left for a resume, otherwise
+        None
+    """
+    if failures is None:
+        checkpoint_manager.mark_checkpoint_cancelled(checkpoint)
+        save_checkpoint_or_stop(checkpoint_manager, checkpoint)
+        return None
+
+    results = checkpoint.results
+    results.failed_social_changes += failures
+    results.error_count += len(failures)
+    # One ID can match several users, so there can be more failures than IDs
+    results.processed_count = max(0, results.processed_count - len(failures))
+    results.found_users = unchecked_users
+    if unchecked_users:
+        _keep_unchecked_users(unchecked_users, checkpoint, checkpoint_manager)
+        return checkpoint.checkpoint_id
+
+    checkpoint.changes_pending = False
+    _finalize_checkpoint_completion(checkpoint, checkpoint_manager, "Social search")
+    return None
+
+
+def _keep_unchecked_users(
+    unchecked_users: list[dict[str, Any]],
+    checkpoint: Checkpoint,
+    checkpoint_manager: CheckpointManager,
+) -> None:
+    """List the users left unchanged, and keep the run open for a resume."""
+    reason = "Users that could not be checked again, so they were not changed"
+    user_output(f"\n{reason} ({len(unchecked_users)}):", style="error")
+    for user in unchecked_users:
+        user_output(f"  {user['user_id']}")
+    checkpoint_manager.mark_checkpoint_failed(checkpoint, reason)
+    checkpoint_manager.save_checkpoint(checkpoint)
+
+
+def _look_up_saved_users(
+    saved_users: list[dict[str, Any]], client: Auth0Client
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Read the current state of users that an earlier session found.
+
+    Users who are already deleted drop out. If a user's social identity is
+    already unlinked, the detached account it left behind takes their place.
+
+    Args:
+        saved_users: Users from the checkpoint
+        client: Auth0 API client
+
+    Returns:
+        Tuple of (current_users, unchecked_users): users that still need a
+        change, and saved users whose lookup failed
+    """
+    current_users = []
+    unchecked_users = []
+    with live_progress(len(saved_users), "Checking users again") as advance:
+        for saved in saved_users:
+            try:
+                user = _current_state_of(saved, client)
+            except UserLookupError as e:
+                print_error(str(e), user_id=saved["user_id"], operation="social_unlink")
+                unchecked_users.append(saved)
+                user = None
+            except ValueError:
+                # An ID the tool can't handle. Trying again won't help, so let
+                # the delete or unlink report it as failed.
+                user = saved
+            if user is not None:
+                current_users.append(user)
+            advance()
+    return current_users, unchecked_users
+
+
+def _current_state_of(
+    saved: dict[str, Any], client: Auth0Client
+) -> dict[str, Any] | None:
+    """Fetch a saved user, or the detached account if it was already unlinked."""
+    match_args = (saved["social_id"], saved["social_provider"])
+    user = get_user_details(saved["user_id"], client)
+    if user and not _find_matching_identity(user.get("identities", []), *match_args):
+        unlinked = _find_matching_identity(saved["identities"], *match_args) or {}
+        user = get_user_details(
+            f"{unlinked.get('provider')}|{saved['social_id']}", client
+        )
+    if not user:
+        return None
+    return _user_to_save(
+        {
+            **user,
+            "social_id": saved["social_id"],
+            "social_provider": saved["social_provider"],
+        }
     )
 
-    return None  # Operation completed successfully
 
-
-def _process_final_social_search_results(
+def _change_found_users(
     found_users: list[dict[str, Any]],
-    not_found_ids: list[str],
     checkpoint: Checkpoint,
     client: Auth0Client,
     auto_delete: bool,
-) -> None:
-    """Process final social search results and perform operations.
+) -> list[str] | None:
+    """Show what was found, then delete and unlink.
 
     Args:
         found_users: All users found during search
-        not_found_ids: Social IDs that were not found
         checkpoint: Current checkpoint
         client: Auth0 API client
         auto_delete: Whether to auto-delete users
-    """
-    total_processed = len(checkpoint.processed_items) + len(checkpoint.remaining_items)
 
-    # Categorize users based on their identity configuration
+    Returns:
+        list[str] | None: One line per failed change, or None if the user
+        declined
+    """
     users_to_delete, identities_to_unlink, auth0_main_protected = categorize_users(
         found_users, auto_delete
     )
-
-    # Display search results
     _display_search_results(
-        total_processed,
+        len(checkpoint.processed_items) + len(checkpoint.remaining_items),
         found_users,
-        not_found_ids,
+        checkpoint.results.not_found_users,
         users_to_delete,
         identities_to_unlink,
         auth0_main_protected,
         auto_delete,
     )
-
-    # Handle auto-delete operations
-    _handle_auto_delete_operations(
+    _print_failed_ids("Social IDs that could not be looked up", checkpoint.results)
+    return _handle_auto_delete_operations(
         users_to_delete,
         identities_to_unlink,
         client,
@@ -1290,20 +1458,31 @@ def _process_final_social_search_results(
     )
 
 
+def _print_failed_ids(title: str, results: ProcessingResults) -> None:
+    """List the inputs whose lookup failed. Prints nothing if there are none."""
+    if results.failed_users:
+        user_output(f"\n{title} ({len(results.failed_users)}):", style="error")
+        for item in results.failed_users:
+            user_output(f"  {item}")
+
+
 def search_batch_social_ids(
-    social_ids: list[str], client: Auth0Client
-) -> tuple[list[dict[str, Any]], list[str]]:
+    social_ids: list[str], client: Auth0Client, provider: str | None = None
+) -> tuple[list[dict[str, Any]], list[str], list[str]]:
     """Search for users with a batch of social media IDs.
 
     Args:
         social_ids: List of social media IDs to search for
         client: Auth0 API client
+        provider: Only match identities of this provider, or None for any
 
     Returns:
-        Tuple of (found_users, not_found_ids)
+        Tuple of (found_users, not_found_ids, failed_ids). A failed ID could
+        not be looked up, so it is unknown whether a user has it.
     """
-    found_users = []
-    not_found_ids = []
+    found_users: list[dict[str, Any]] = []
+    not_found_ids: list[str] = []
+    failed_ids: list[str] = []
 
     with live_progress(len(social_ids), "Searching social IDs") as advance:
         for social_id in social_ids:
@@ -1315,56 +1494,60 @@ def search_batch_social_ids(
                 advance()
                 continue
 
-            # Search for users with this social ID
-            users_found = _search_single_social_id(social_id, client)
-            if users_found:
-                # Add social_id to each user for later processing
-                for user in users_found:
-                    user["social_id"] = social_id
-                found_users.extend(users_found)
-            else:
+            try:
+                users_found = _search_single_social_id(social_id, client, provider)
+            except UserLookupError as e:
+                print_error(str(e), social_id=social_id, operation="social_search")
+                failed_ids.append(social_id)
+                advance()
+                continue
+
+            # Remember what each user was matched by, for later processing
+            for user in users_found:
+                user.update(social_id=social_id, social_provider=provider)
+            found_users.extend(users_found)
+            if not users_found:
                 not_found_ids.append(social_id)
 
             advance()
-    return found_users, not_found_ids
+    return found_users, not_found_ids, failed_ids
 
 
 def _search_single_social_id(
-    social_id: str, client: Auth0Client
+    social_id: str, client: Auth0Client, provider: str | None = None
 ) -> list[dict[str, Any]]:
     """Search for users with a specific social media ID.
 
     Args:
         social_id: The social media ID to search for
         client: Auth0 API client
+        provider: Only match identities of this provider, or None for any
 
     Returns:
         List[Dict[str, Any]]: List of users found with this social ID
+
+    Raises:
+        UserLookupError: If the search failed
     """
     query = f'identities.user_id:"{social_id}"'
+    if provider:
+        query += f' AND identities.provider:"{provider}"'
     result = client.search_users(query)
 
-    found_users: list[dict[str, Any]] = []
-
-    if not result.success:
-        print_error(
-            f"Error searching for social ID {social_id}: {result.error_message}",
-            social_id=social_id,
-            operation="social_search",
+    if not result.success or not isinstance(result.data, dict):
+        raise UserLookupError(
+            f"Could not search for social ID {social_id}",
+            result.error_message or "unreadable response",
         )
-        return found_users
 
-    data = result.data if isinstance(result.data, dict) else {}
-    if "users" in data:
-        for user in data["users"]:
-            # Verify this user actually has the social ID
-            if "identities" in user and isinstance(user["identities"], list):
-                for identity in user["identities"]:
-                    if identity.get("user_id") == social_id:
-                        found_users.append(user)
-                        break
-
-    return found_users
+    # The query matches the ID and the provider separately, so check that one
+    # and the same identity has both
+    return [
+        user
+        for user in result.data.get("users", [])
+        if isinstance(user.get("identities"), list)
+        and _find_matching_identity(user["identities"], social_id, provider)
+    ]
 
 
 def check_unblocked_users_with_checkpoints(
@@ -1391,28 +1574,6 @@ def check_unblocked_users_with_checkpoints(
     )
 
 
-def _process_check_unblocked_batch(
-    batch_user_ids: list[str],
-    client: Auth0Client,
-    accumulator: dict[str, list[str]],
-) -> dict[str, int]:
-    """Process a batch of user IDs to check for unblocked status.
-
-    Args:
-        batch_user_ids: List of user IDs to check
-        client: Auth0 API client
-        accumulator: Dictionary to accumulate unblocked users
-
-    Returns:
-        dict: Batch processing results for checkpoint update
-    """
-    batch_unblocked = _check_batch_unblocked_users(batch_user_ids, client)
-
-    accumulator["unblocked_users"].extend(batch_unblocked)
-
-    return {}  # No specific results to track for checkpoint
-
-
 def _process_check_unblocked_with_checkpoints(
     checkpoint: Checkpoint,
     client: Auth0Client,
@@ -1433,46 +1594,56 @@ def _process_check_unblocked_with_checkpoints(
     Returns:
         Optional[str]: Checkpoint ID if operation was interrupted, None if completed
     """
-    # Initialize results accumulator
-    results_accumulator: dict[str, list[str]] = {"unblocked_users": []}
-
-    # Process with checkpoint support
     checkpoint_result = _process_batch_items_with_checkpoints(
         checkpoint,
         checkpoint_manager,
-        _process_check_unblocked_batch,
+        _check_batch_unblocked_users,
         "check_unblocked_users",
         client,
-        results_accumulator,
     )
 
     if checkpoint_result is not None:
         return checkpoint_result
 
-    # Display results
-    _display_check_unblocked_results(results_accumulator["unblocked_users"])
+    _display_check_unblocked_results(checkpoint.results)
     return None
 
 
-def _display_check_unblocked_results(unblocked_users: list[str]) -> None:
+def _display_check_unblocked_results(results: ProcessingResults) -> None:
     """Display results of check unblocked operation.
 
     Args:
-        unblocked_users: List of unblocked user IDs
+        results: Checkpoint results, which also cover earlier sessions of a
+            resumed run
     """
-    if unblocked_users:
-        print_warning(
-            f"Found {len(unblocked_users)} unblocked users:",
-            count=len(unblocked_users),
-            operation="check_unblocked",
+    if results.unblocked_users:
+        user_output(
+            f"\nFound {len(results.unblocked_users)} unblocked users:",
+            style="warning",
         )
-        for user_id in unblocked_users:
-            print_info(f"  {user_id}", user_id=user_id, status="unblocked")
-    else:
-        print_info("All users are blocked.", operation="check_unblocked")
+        for user_id in results.unblocked_users:
+            user_output(f"  {user_id}")
+
+    skipped = [
+        *(f"{item} (not a user ID)" for item in results.invalid_user_ids),
+        *(f"{item} (no such user)" for item in results.not_found_users),
+    ]
+    if skipped:
+        user_output(f"\nSkipped ({len(skipped)}):", style="warning")
+        for line in skipped:
+            user_output(f"  {line}")
+    _print_failed_ids("Users that could not be checked", results)
+
+    if not results.unblocked_users:
+        if skipped or results.failed_users:
+            user_output("\nNone of the users that could be checked are unblocked.")
+        else:
+            user_output("\nAll users are blocked.", style="success")
 
 
-def _check_batch_unblocked_users(user_ids: list[str], client: Auth0Client) -> list[str]:
+def _check_batch_unblocked_users(
+    user_ids: list[str], client: Auth0Client
+) -> dict[str, list[str]]:
     """Check a batch of users for unblocked status.
 
     Args:
@@ -1480,34 +1651,34 @@ def _check_batch_unblocked_users(user_ids: list[str], client: Auth0Client) -> li
         client: Auth0 API client
 
     Returns:
-        List[str]: List of unblocked user IDs
+        dict: Unblocked users, plus the lines that could not be checked, in
+        the shape of the checkpoint results
     """
-    unblocked = []
+    results: dict[str, list[str]] = {
+        "unblocked_users": [],
+        "invalid_user_ids": [],
+        "not_found_users": [],
+        "failed_users": [],
+    }
 
     with live_progress(len(user_ids), "Checking users") as advance:
         for user_id in user_ids:
             if shutdown_requested():
                 break
 
-            encoded_id = secure_url_encode(user_id, "user ID")
-            result = client.get_user(encoded_id)
-
-            if result.success and isinstance(result.data, dict):
-                if not result.data.get("blocked", False):
-                    unblocked.append(user_id)
-            elif result.success:
-                print_error(
-                    f"Unexpected response format for user {user_id}: {type(result.data)}",
-                    user_id=user_id,
-                    operation="check_blocked",
-                )
-            else:
-                print_error(
-                    f"Error checking user {user_id}: {result.error_message}",
-                    user_id=user_id,
-                    operation="check_blocked",
-                )
+            try:
+                user = get_user_details(user_id, client)
+                if user is None:
+                    results["not_found_users"].append(user_id)
+                elif not user.get("blocked", False):
+                    results["unblocked_users"].append(user_id)
+            except UserLookupError as e:
+                print_error(str(e), user_id=user_id, operation="check_blocked")
+                results["failed_users"].append(user_id)
+            except ValueError:
+                # An email or a malformed ID. Skip the line, not the whole run.
+                results["invalid_user_ids"].append(user_id)
 
             advance()
 
-    return unblocked
+    return results

@@ -3,6 +3,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from src.deletepy.core.auth import AuthConfigError, doctor, get_access_token
+from tests.fake_auth0 import BASE_URL
 
 
 @pytest.fixture
@@ -100,7 +101,7 @@ def test_get_access_token_invalid_json(mock_requests, mock_response, mock_config
 def test_doctor_success():
     """Test doctor function with successful credentials."""
     with (
-        patch("src.deletepy.core.config.get_env_config") as mock_get_config,
+        patch("src.deletepy.core.auth.get_env_config") as mock_get_config,
         patch("src.deletepy.core.auth.get_access_token") as mock_get_token,
     ):
         # Mock successful configuration
@@ -126,7 +127,7 @@ def test_doctor_success():
 def test_doctor_with_api_test_success():
     """Test doctor function with API test enabled and successful."""
     with (
-        patch("src.deletepy.core.config.get_env_config") as mock_get_config,
+        patch("src.deletepy.core.auth.get_env_config") as mock_get_config,
         patch("src.deletepy.core.auth.get_access_token") as mock_get_token,
         patch("src.deletepy.core.auth.create_client_from_token") as mock_create_client,
     ):
@@ -168,7 +169,7 @@ def test_doctor_with_api_test_success():
 def test_doctor_with_api_test_failure():
     """Test doctor function with API test enabled but API call fails."""
     with (
-        patch("src.deletepy.core.config.get_env_config") as mock_get_config,
+        patch("src.deletepy.core.auth.get_env_config") as mock_get_config,
         patch("src.deletepy.core.auth.get_access_token") as mock_get_token,
         patch("src.deletepy.core.auth.create_client_from_token") as mock_create_client,
     ):
@@ -199,7 +200,7 @@ def test_doctor_with_api_test_failure():
             params={"per_page": 1},
             operation_name="doctor API test",
         )
-        assert result["success"] is True
+        assert result["success"] is False
         assert result["environment"] == "dev"
         assert result["token_obtained"] is True
         assert result["api_tested"] is True
@@ -221,3 +222,23 @@ def test_doctor_auth_config_error():
         assert result["api_tested"] is False
         assert "Authentication configuration is invalid" in result["details"]
         assert "Missing client ID" in result["error"]
+
+
+@pytest.mark.parametrize("status_code", [401, 403])
+def test_doctor_command_fails_when_the_api_call_is_refused(
+    cli, monkeypatch, status_code
+):
+    config = {
+        "client_id": "test_client_id",
+        "domain": "fake.eu.auth0.com",
+        "base_url": BASE_URL,
+    }
+    monkeypatch.setattr("deletepy.core.auth.get_env_config", lambda env: config)
+    monkeypatch.setattr("deletepy.core.auth.get_access_token", lambda env: "token")
+    cli.auth0.intercept = lambda *_: status_code
+
+    result = cli.run("doctor", "dev", "--test-api")
+
+    assert result.exit_code == 1
+    assert "API access test successful" not in result.output
+    assert f"API access failed with status {status_code}" in result.output

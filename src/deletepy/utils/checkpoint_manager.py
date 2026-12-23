@@ -10,6 +10,7 @@ from rich.table import Table
 from rich.text import Text
 
 from ..models.checkpoint import (
+    CURRENT_VERSION,
     BatchProgress,
     Checkpoint,
     CheckpointStatus,
@@ -32,6 +33,10 @@ from ..utils.rich_utils import get_console
 class CheckpointManager:
     """Manages checkpoint operations for resumable batch processing."""
 
+    # The checkpoint a user agreed to resume. The run uses this one, not the
+    # file, which another run may have changed since.
+    approved_checkpoint: Checkpoint | None = None
+
     def __init__(self, checkpoint_dir: str | Path = ".checkpoints"):
         """Initialize checkpoint manager.
 
@@ -40,6 +45,8 @@ class CheckpointManager:
         """
         self.checkpoint_dir = Path(checkpoint_dir)
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        # The checkpoint of the current run, so a caller can read its results
+        self.last_checkpoint: Checkpoint | None = None
 
     def generate_checkpoint_id(self, operation_type: OperationType, env: str) -> str:
         """Generate a unique checkpoint ID.
@@ -94,15 +101,12 @@ class CheckpointManager:
         Returns:
             bool: True if successful, False otherwise
         """
+        self.last_checkpoint = checkpoint
         try:
             checkpoint.updated_at = datetime.now()
+            checkpoint.version = CURRENT_VERSION
             checkpoint_path = self.get_checkpoint_path(checkpoint.checkpoint_id)
-
-            # Create backup if checkpoint already exists
-            if checkpoint_path.exists():
-                backup_path = checkpoint_path.with_suffix(".json.backup")
-                shutil.copy2(checkpoint_path, backup_path)
-
+            self._back_up(checkpoint_path)
             checkpoint.save_to_file(checkpoint_path)
 
             # Checkpoint saves are automatic - only log at DEBUG level
@@ -116,6 +120,27 @@ class CheckpointManager:
         except Exception as e:
             print_error(f"Failed to save checkpoint {checkpoint.checkpoint_id}: {e}")
             return False
+
+    @staticmethod
+    def _back_up(checkpoint_path: Path) -> None:
+        """Copy a checkpoint file to its backup, unless the file is damaged.
+
+        The run may have been recovered from the backup, and then the backup is
+        the only good copy until the new file is written.
+        """
+        try:
+            Checkpoint.load_from_file(checkpoint_path)
+        except Exception:
+            return
+        shutil.copy2(checkpoint_path, checkpoint_path.with_suffix(".json.backup"))
+
+    def has_changed(self, checkpoint: Checkpoint) -> bool:
+        """Check if another run saved or deleted a checkpoint after it was loaded."""
+        path = self.get_checkpoint_path(checkpoint.checkpoint_id)
+        try:
+            return self._read_checkpoint(path).updated_at != checkpoint.updated_at
+        except Exception:
+            return True
 
     def load_checkpoint(self, checkpoint_id: str) -> Checkpoint | None:
         """Load a checkpoint from disk.
@@ -133,13 +158,37 @@ class CheckpointManager:
                 print_error(f"Checkpoint not found: {checkpoint_id}")
                 return None
 
-            checkpoint = Checkpoint.load_from_file(checkpoint_path)
+            checkpoint = self._read_checkpoint(checkpoint_path)
             print_success(f"Checkpoint loaded: {checkpoint_id}")
             return checkpoint
 
         except Exception as e:
             print_error(f"Failed to load checkpoint {checkpoint_id}: {e}")
             return None
+
+    @staticmethod
+    def _read_checkpoint(checkpoint_path: Path) -> Checkpoint:
+        """Read a checkpoint file, or its backup if the file is damaged.
+
+        The backup is one save older, so a resume from it repeats the last
+        batch.
+
+        Raises:
+            Exception: If neither file can be read
+        """
+        try:
+            return Checkpoint.load_from_file(checkpoint_path)
+        except Exception as error:
+            backup_path = checkpoint_path.with_suffix(".json.backup")
+            try:
+                checkpoint = Checkpoint.load_from_file(backup_path)
+            except Exception:
+                raise error from None
+            print_warning(
+                f"Checkpoint file {checkpoint_path.name} is damaged ({error}). "
+                "Using its backup, which can be one batch behind."
+            )
+            return checkpoint
 
     def list_checkpoints(
         self,
@@ -165,7 +214,7 @@ class CheckpointManager:
                     continue
 
                 try:
-                    checkpoint = Checkpoint.load_from_file(checkpoint_file)
+                    checkpoint = self._read_checkpoint(checkpoint_file)
 
                     # Apply filters
                     if operation_type and checkpoint.operation_type != operation_type:
@@ -270,16 +319,24 @@ class CheckpointManager:
 
         return deleted_count
 
-    def clean_failed_checkpoints(self) -> int:
+    def clean_failed_checkpoints(self, dry_run: bool = False) -> int:
         """Clean up failed checkpoints.
 
+        Args:
+            dry_run: If True, only show what would be deleted without deleting
+
         Returns:
-            int: Number of checkpoints deleted
+            int: Number of checkpoints deleted (or would be deleted in dry-run)
         """
         deleted_count = 0
 
         try:
             checkpoints = self.list_checkpoints(status=CheckpointStatus.FAILED)
+
+            if dry_run:
+                if checkpoints:
+                    self.display_checkpoints(checkpoints)
+                return len(checkpoints)
 
             for checkpoint in checkpoints:
                 if self.delete_checkpoint(checkpoint.checkpoint_id):
@@ -467,7 +524,7 @@ class CheckpointManager:
         Args:
             checkpoint: Checkpoint to check and update
         """
-        if len(checkpoint.remaining_items) == 0:
+        if len(checkpoint.remaining_items) == 0 and not checkpoint.changes_pending:
             checkpoint.status = CheckpointStatus.COMPLETED
 
     def _update_timestamp(self, checkpoint: Checkpoint) -> None:
@@ -598,25 +655,7 @@ class CheckpointManager:
         print(f"  Not Found: {results.not_found_count}")
         print(f"  Multiple Users: {results.multiple_users_count}")
 
-        # Only surfaced when non-empty: for a run interrupted before the
-        # summary printed, this is the sole way to recover which users the
-        # force-OTP flag did not land on.
-        if results.force_otp_failed:
-            print(f"  Force-OTP Failed: {len(results.force_otp_failed)}")
-            for user_id in results.force_otp_failed:
-                print(f"    - {user_id}")
-        if results.force_otp_orphaned:
-            print(f"  Force-OTP Orphaned: {len(results.force_otp_orphaned)}")
-            for user_id in results.force_otp_orphaned:
-                print(f"    - {user_id}")
-        if results.revocation_incomplete:
-            print(f"  Revocation Incomplete: {len(results.revocation_incomplete)}")
-            for user_id in results.revocation_incomplete:
-                print(f"    - {user_id}")
-        if results.failed_users:
-            print(f"  Failed Users: {len(results.failed_users)}")
-            for user_id in results.failed_users:
-                print(f"    - {user_id}")
+        self._print_user_lists(results)
 
         if results.errors:
             print("\nRecent Errors:")
@@ -624,6 +663,34 @@ class CheckpointManager:
                 print(f"  - {error.get('error', 'Unknown error')}")
 
         print("")
+
+    def _print_user_lists(self, results: ProcessingResults) -> None:
+        """Print every list of users that isn't empty.
+
+        For a run that stopped before its summary, this is the only way to see
+        which users failed or were skipped.
+        """
+        several_accounts = [
+            f"{email}: {', '.join(user_ids)}"
+            for email, user_ids in results.multiple_users.items()
+        ]
+        for label, user_ids in (
+            ("Force-OTP Failed", results.force_otp_failed),
+            ("Force-OTP Orphaned", results.force_otp_orphaned),
+            ("Revocation Incomplete", results.revocation_incomplete),
+            ("Password Rotation Failed", results.rotation_failed_users),
+            ("No Password To Rotate", results.users_without_database),
+            ("Unblocked Users", results.unblocked_users),
+            ("Failed Users", results.failed_users),
+            ("Failed Deletes And Unlinks", results.failed_social_changes),
+            ("Not Found In Auth0", results.not_found_users),
+            ("Invalid IDs", results.invalid_user_ids),
+            ("Emails With Several Accounts", several_accounts),
+        ):
+            if user_ids:
+                print(f"  {label}: {len(user_ids)}")
+                for user_id in user_ids:
+                    print(f"    - {user_id}")
 
     def get_checkpoint_size(self, checkpoint_id: str) -> int:
         """Get the size of a checkpoint file in bytes.

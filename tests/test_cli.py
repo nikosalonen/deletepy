@@ -284,7 +284,7 @@ class TestOperationHandler:
             assert len(user_ids) == 3
             assert user_ids == ["user1", "user2", "user3"]
             mock_create_client.assert_called_once_with(
-                "test_token", "https://test.auth0.com", "dev"
+                "test_token", "https://test.auth0.com", "dev", token_provider=ANY
             )
         finally:
             os.unlink(temp_path)
@@ -337,14 +337,14 @@ class TestOperationHandler:
         mock_client = MagicMock()
 
         handler = OperationHandler()
-        emails = handler._fetch_user_emails(
+        emails, skipped, failed = handler._fetch_user_emails(
             ["auth0|123", "auth0|456", "auth0|789"],
             mock_client,
         )
 
-        assert len(emails) == 2
-        assert "user1@example.com" in emails
-        assert "user2@example.com" in emails
+        assert emails == ["user1@example.com", "user2@example.com"]
+        assert skipped == ["auth0|789 (no such user, or no email)"]
+        assert failed == []
 
     def test_calculate_export_parameters(self):
         """Test _calculate_export_parameters helper method."""
@@ -708,8 +708,10 @@ class TestDryRunHandoff:
         mock_preview.side_effect = ValueError("preview exploded")
         handler = OperationHandler()
 
-        handler._handle_dry_run_preview(["auth0|1"], MagicMock(), "block", None)
+        with pytest.raises(SystemExit) as stopped:
+            handler._handle_dry_run_preview(["auth0|1"], MagicMock(), "block", None)
 
+        assert stopped.value.code == 1
         mock_batch.assert_not_called()
 
 
@@ -862,6 +864,8 @@ class TestProdConfirmationGaps:
         ):
             manager = manager_cls.return_value
             manager.load_checkpoint.return_value = checkpoint
+            manager.has_changed.return_value = False
+            manager.last_checkpoint = None  # the mocked run saves nothing
             handler.handle_resume_checkpoint(checkpoint.checkpoint_id, None)
         return manager, mock_client
 
@@ -1100,7 +1104,11 @@ class TestUnifiedPrompts:
     def test_social_dry_run_asks_one_question(
         self, mock_preview, mock_run, env, mentions_typed
     ):
-        mock_preview.return_value = {"users_to_delete": 1, "identities_to_unlink": 2}
+        mock_preview.return_value = {
+            "users_to_delete": 1,
+            "identities_to_unlink": 2,
+            "failed_ids_list": [],
+        }
         mock_run.return_value = None
         with patch(
             "src.deletepy.cli.commands.confirm_action", return_value=True
@@ -1122,7 +1130,11 @@ class TestUnifiedPrompts:
         self, mock_preview, _mock_confirm, _mock_run
     ):
         """After the user says yes, a failure must fail the command."""
-        mock_preview.return_value = {"users_to_delete": 1, "identities_to_unlink": 0}
+        mock_preview.return_value = {
+            "users_to_delete": 1,
+            "identities_to_unlink": 0,
+            "failed_ids_list": [],
+        }
 
         with pytest.raises(RuntimeError, match="API down"):
             OperationHandler()._handle_social_dry_run_preview(["1"], MagicMock(), "dev")
@@ -1177,3 +1189,16 @@ class TestStoppedRunExitCode:
 
     def test_completed_run_does_not_exit(self):
         self._run_block(None)
+
+
+def test_interrupted_command_line_gives_a_non_zero_exit_code():
+    """A script must not take a stopped run for a finished one."""
+    from src.deletepy.cli.main import main
+
+    with (
+        patch("src.deletepy.cli.main.cli", side_effect=KeyboardInterrupt),
+        pytest.raises(SystemExit) as stopped,
+    ):
+        main()
+
+    assert stopped.value.code == 1

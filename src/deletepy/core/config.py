@@ -17,10 +17,16 @@ API_RETRY_BACKOFF_BASE = 1.0  # base delay in seconds for exponential backoff
 
 
 def check_env_file() -> None:
-    """Check if .env file exists and load it."""
-    env_path = ".env"
-    if os.path.exists(env_path):
-        dotenv.load_dotenv(env_path)
+    """Load the .env file, if there is one.
+
+    Uses .env in the current folder, or else the closest one above the package
+    (a source checkout). Values in the file win over exported variables. This
+    is the only place that loads .env, so the tenant shown in a prompt is
+    always the tenant the run uses.
+    """
+    env_path = ".env" if os.path.exists(".env") else dotenv.find_dotenv()
+    if env_path:
+        dotenv.load_dotenv(env_path, override=True)
 
 
 def validate_env_var(name: str, value: str | None) -> str:

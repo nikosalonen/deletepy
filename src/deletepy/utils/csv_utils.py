@@ -4,22 +4,58 @@ from __future__ import annotations
 
 import csv
 import re
-from typing import Any, NamedTuple, TextIO, cast
+from collections.abc import Sequence
+from functools import cache
+from typing import Any, NamedTuple, TextIO
 
 from ..core.auth import get_access_token
 from ..core.auth0_client import Auth0Client, create_client_from_token
 from ..core.config import get_base_url
-from ..core.exceptions import FileOperationError
-from ..operations.user_ops import get_user_details
+from ..core.exceptions import (
+    AuthenticationError,
+    FileOperationError,
+    UserLookupError,
+)
+from ..operations.user_ops import get_user_details, get_users_by_email
 from ..utils.display_utils import (
     choose_option,
     print_error,
     print_info,
     print_warning,
 )
-from .auth_utils import AUTH0_USER_ID_PREFIXES, is_auth0_user_id
+from .auth_utils import looks_like_email
 from .file_utils import safe_file_read, safe_file_write
+from .logging_utils import user_output
 from .validators import SecurityValidator
+
+# Column names that mark a one-column file as CSV, without case or punctuation
+_KNOWN_HEADERS = frozenset(
+    {
+        *("id", "ids", "userid", "userids", "identifier", "identifiers"),
+        *("user", "users", "username", "usernames", "name", "nickname"),
+        *("email", "emails", "emailaddress", "mail", "subject", "sub", "principal"),
+    }
+)
+
+
+def _is_user_id(identifier: str) -> bool:
+    """Tell a user ID from an email or username, whatever the provider.
+
+    Only user IDs contain a pipe. A list of known providers would miss custom
+    and enterprise connections such as "oauth2|my__conn|42".
+    """
+    return "|" in identifier
+
+
+@cache
+def _client_for_env(env: str) -> Auth0Client:
+    """Create one client per environment, so all rows share one token."""
+    return create_client_from_token(
+        get_access_token(env),
+        get_base_url(env),
+        env,
+        token_provider=lambda: get_access_token(env),
+    )
 
 
 def sanitize_identifiers(identifiers: list[str]) -> list[str]:
@@ -42,12 +78,33 @@ def sanitize_identifiers(identifiers: list[str]) -> list[str]:
     ]
 
 
+class CleanupResult(NamedTuple):
+    """Identifiers read from a file, and those that could not be converted.
+
+    An unresolved identifier is also in identifiers, in its original form. A
+    row without an identifier is only in unresolved, as in "line 3".
+    """
+
+    identifiers: list[str]
+    unresolved: list[str]
+
+
 class CsvRowData(NamedTuple):
     """Data structure to hold CSV row information for enhanced processing."""
 
     identifier: str
     user_id: str | None
     row_data: dict[str, str]
+
+
+class FileContent(NamedTuple):
+    """What was read from an input file, before any lookup."""
+
+    identifiers: list[str | CsvRowData]
+    # True if the values are used as they are, whatever they look like
+    keep_as_is: bool = False
+    # Rows that have data but no identifier, as in "line 3"
+    rows_without_value: Sequence[str] = ()
 
 
 def find_best_column(headers: list[str], output_type: str = "user_id") -> str | None:
@@ -114,7 +171,8 @@ def resolve_encoded_username(username: str, env: str | None = None) -> str:
 
     Args:
         username: Encoded username (with _at_ or __) or regular identifier
-        env: Environment to use for Auth0 API (dev/prod)
+        env: Environment to use for Auth0 API (dev/prod). Without one, the @
+            is put back without checking who the address belongs to.
 
     Returns:
         Resolved email address or original identifier if resolution fails
@@ -126,14 +184,9 @@ def resolve_encoded_username(username: str, env: str | None = None) -> str:
     if not _needs_username_resolution(validated_username):
         return validated_username
 
-    # Try Auth0 API resolution if env is provided
     if env:
-        resolved = _try_auth0_username_resolution(validated_username, env)
-        if resolved:
-            return resolved
-
-    # Fallback to string replacement
-    return _apply_username_fallback(validated_username, env)
+        return _look_up_encoded_username(validated_username, env)
+    return _decode_username(validated_username)
 
 
 def _validate_username_input(username: str) -> str:
@@ -167,72 +220,44 @@ def _needs_username_resolution(username: str) -> bool:
         return False
 
     # If it's an Auth0 ID format, return as-is
-    if is_auth0_user_id(username):
+    if _is_user_id(username):
         return False
 
     # Only try to resolve if it contains encoded patterns
-    if "_at_" not in username and "__" not in username:
-        return False
-
-    return True
+    return _is_encoded(username)
 
 
-def _try_auth0_username_resolution(username: str, env: str) -> str | None:
-    """Try to resolve encoded username using Auth0 API.
+def _is_encoded(username: str) -> bool:
+    """Check if a username may be an email with its @ replaced."""
+    return "_at_" in username or "__" in username
+
+
+def _look_up_encoded_username(username: str, env: str) -> str:
+    """Find the email of an encoded username in Auth0.
 
     Args:
         username: Encoded username to resolve
         env: Environment for Auth0 API
 
     Returns:
-        Resolved email or None if resolution fails
+        The user's email, or the username unchanged if it is unknown
     """
     try:
-        token = get_access_token(env)
-        base_url = get_base_url(env)
-
-        if token:
-            client = create_client_from_token(token, base_url, env)
-            # Search for user by encoded username
-            user_details = _search_user_by_field(username, client)
-            if user_details:
-                email = user_details.get("email")
-                if email is not None and isinstance(email, str):
-                    return email
-    except Exception:
-        # If Auth0 API fails, fall back to string replacement
-        pass
-
-    return None
+        user_details = _search_user_by_field(username, _client_for_env(env))
+    except UserLookupError as e:
+        print_warning(f"Could not look up {username}, so it is unchanged: {e}")
+        return username
+    email = (user_details or {}).get("email")
+    return email if email and isinstance(email, str) else username
 
 
-def _apply_username_fallback(username: str, env: str | None) -> str:
-    """Apply string replacement fallback for encoded usernames.
+def _decode_username(username: str) -> str:
+    """Put the @ back into an encoded username.
 
-    Args:
-        username: Encoded username
-        env: Environment (for warning context)
-
-    Returns:
-        Username with string replacement applied
+    This is a guess. The username can belong to a user with another email, and
+    the decoded address to someone else, so never use it with an environment.
     """
-    if "_at_" in username:
-        fallback = username.replace("_at_", "@")
-        if env:  # Only show warning if we tried API and failed
-            print_warning(
-                f"API resolution failed for {username}, using fallback: {fallback}"
-            )
-        return fallback
-    elif "__" in username:
-        # This is problematic as noted - but we'll do it as fallback
-        fallback = username.replace("__", "@")
-        if env:  # Only show warning if we tried API and failed
-            print_warning(
-                f"API resolution failed for {username}, using fallback: {fallback} (may be incomplete)"
-            )
-        return fallback
-
-    return username
+    return username.replace("_at_" if "_at_" in username else "__", "@")
 
 
 def clean_identifier(
@@ -256,8 +281,12 @@ def clean_identifier(
     if not value:
         return ""
 
+    # A user ID can contain the same patterns as an encoded username
+    if _is_user_id(value):
+        return value
+
     # Handle encoded usernames with Auth0 API resolution
-    if "_at_" in value or "__" in value:
+    if _is_encoded(value):
         if preserve_encoded:
             # Keep encoded usernames as-is
             return value
@@ -266,8 +295,33 @@ def clean_identifier(
     return value
 
 
+def _column_name(header: str) -> str:
+    """Reduce a header to its lower case letters, e.g. "User ID" to "userid".
+
+    Auth0 log exports use paths such as "detail.data.user_id", where the last
+    part is the column name.
+    """
+    name = header.strip().strip("\"'").lower()
+    if name.startswith(("detail.", "data.")):
+        name = name.rsplit(".", 1)[1]
+    return re.sub(r"[^a-z]", "", name)
+
+
+def _is_known_header(cell: str) -> bool:
+    """Check if a cell of the first line is a known column name."""
+    return _column_name(cell) in _KNOWN_HEADERS and not re.search(r"\d", cell)
+
+
+def _split_cells(line: str) -> list[str]:
+    """Split one line of a CSV file or a list into its cells."""
+    return [cell.strip() for cell in next(csv.reader([line.strip()]), [])]
+
+
 def _detect_file_type(first_line: str) -> str:
-    """Detect whether file is plain text or CSV based on first line.
+    """Detect whether a file is a list of users or a CSV file with a header.
+
+    Treating a user as the header would silently drop that user, so a line is
+    only a header if nothing in it looks like one.
 
     Args:
         first_line: First line of the file
@@ -275,100 +329,91 @@ def _detect_file_type(first_line: str) -> str:
     Returns:
         'plain_text' or 'csv'
     """
-    first_line = first_line.strip()
-
-    # Check if it's a CSV header line (contains commas and looks like column names)
-    if "," in first_line:
-        # If it contains commas, likely CSV - check if it looks like headers
-        parts = first_line.split(",")
-        if len(parts) > 1:
-            # Check if parts look like column headers (contain descriptive text)
-            header_indicators = [
-                "timestamp",
-                "ip",
-                "user",
-                "data",
-                "type",
-                "id",
-                "name",
-                "email",
-            ]
-            if any(
-                indicator in part.lower()
-                for part in parts
-                for indicator in header_indicators
-            ):
-                return "csv"
-            # If comma-separated but doesn't look like headers, check if first part is an identifier
-            first_part = parts[0].strip()
-            if (
-                first_part.startswith(AUTH0_USER_ID_PREFIXES)
-                or ("@" in first_part and "." in first_part)  # email-like
-                or "__" in first_part
-                or "_at_" in first_part
-            ):
-                return "plain_text"
-        return "csv"
-
-    # If no commas, check if it looks like a single identifier
-    if (
-        first_line.startswith(AUTH0_USER_ID_PREFIXES)
-        or ("@" in first_line and "." in first_line)  # email-like pattern
-        or "__" in first_line
-        or "_at_" in first_line
-    ):
+    cells = _split_cells(first_line)
+    if not cells or any(_is_user_id(c) or looks_like_email(c) for c in cells):
         return "plain_text"
-
+    if any(_is_known_header(cell) for cell in cells):
+        return "csv"
+    first_cell = cells[0]
+    if len(cells) == 1 or first_cell.isdigit() or _is_encoded(first_cell):
+        return "plain_text"
     return "csv"
 
 
-def _process_plain_text(infile: TextIO, env: str | None = None) -> list[str]:
-    """Process plain text file with identifiers.
+def _pick_column(rows: list[list[str]], output_type: str) -> int:
+    """Pick the column that identifies the users in a list without a header.
+
+    It is the first one with a user ID or an email, or else the first column.
+    The whole list uses the same column, because another cell of a line can be
+    somebody else, such as the user's manager.
+    """
+    checks = [_is_user_id, looks_like_email]
+    if output_type == "email":
+        checks.reverse()
+    for check in checks:
+        matches = [i for cells in rows for i, cell in enumerate(cells) if check(cell)]
+        if matches:
+            return min(matches)
+    return 0
+
+
+def _process_plain_text(infile: TextIO, output_type: str) -> FileContent:
+    """Read a list of users, with one user on each line.
 
     Args:
         infile: File object to read from
-        env: Environment for Auth0 API resolution
+        output_type: Type of output desired (username|email|user_id)
 
     Returns:
-        List of cleaned identifiers
+        FileContent: The identifiers in the file, and lines without one
     """
     print_info("Detected plain text file with identifiers")
-    identifiers = []
+    rows = [_split_cells(line) for line in infile]
+    column = _pick_column(rows, output_type)
+    if any(len(cells) > 1 for cells in rows):
+        print_info(f"The file has no header. Using column {column + 1}.")
 
-    for line in infile:
-        # Use clean_identifier which now includes comprehensive validation
-        cleaned = clean_identifier(line, env)
+    identifiers: list[str | CsvRowData] = []
+    rows_without_value = []
+    for line_number, cells in enumerate(rows, start=1):
+        cell = cells[column] if column < len(cells) else ""
+        cleaned = clean_identifier(cell, preserve_encoded=True)
         if cleaned:
             identifiers.append(cleaned)
+        elif any(cells):
+            rows_without_value.append(f"line {line_number}")
+    return FileContent(identifiers, rows_without_value=rows_without_value)
 
-    return identifiers
 
-
-def _process_csv_file(
-    infile: TextIO, output_type: str = "user_id", env: str | None = None
-) -> tuple[list[str | CsvRowData], bool]:
+def _process_csv_file(infile: TextIO, output_type: str) -> FileContent:
     """Process CSV file and extract identifiers with row context.
 
     Args:
         infile: File object to read from
         output_type: Type of output desired (username|email|user_id)
-        env: Environment for Auth0 API resolution
 
     Returns:
-        Tuple of (identifiers/row_data list, skip_resolution flag)
+        FileContent: The identifiers in the file, and rows without one
     """
     reader, headers = _setup_csv_reader(infile)
     if not headers or not reader:
-        return [], False
+        return FileContent([])
 
     best_column, user_id_column = _determine_csv_columns(headers, output_type)
-    skip_resolution = _setup_processing_config(best_column, output_type)
+    keep_as_is = _is_username_column(best_column, output_type)
+    if keep_as_is:
+        print_info(f"Column '{best_column}' has usernames. No lookups are needed.")
+        user_id_column = None
 
-    identifiers = _process_csv_rows(
-        reader, best_column, user_id_column, output_type, env, skip_resolution
-    )
-
-    return identifiers, skip_resolution
+    identifiers: list[str | CsvRowData] = []
+    rows_without_value = []
+    for row in reader:
+        record = _create_identifier_record(row, best_column, user_id_column)
+        if record:
+            identifiers.append(record)
+        elif any(row.values()):
+            rows_without_value.append(f"line {reader.line_num}")
+    return FileContent(identifiers, keep_as_is, rows_without_value)
 
 
 def _setup_csv_reader(
@@ -421,132 +466,54 @@ def _determine_csv_columns(
     print_info(f"Using column: {best_column}")
 
     # Find user_id column for fallback lookup
-    user_id_column = None
-    for header in headers:
-        if header.lower() == "user_id":
-            user_id_column = header
-            break
+    user_id_column = next((h for h in headers if _column_name(h) == "userid"), None)
 
     return best_column, user_id_column
 
 
-def _setup_processing_config(best_column: str, output_type: str) -> bool:
-    """Setup processing configuration and determine if resolution should be skipped.
-
-    Args:
-        best_column: The selected column name
-        output_type: Type of output desired
-
-    Returns:
-        bool: True if resolution should be skipped
-    """
-    skip_resolution = _should_skip_resolution(best_column, output_type)
-    if skip_resolution:
-        data_type = "username" if output_type == "username" else "email"
-        print_info(
-            f"CSV column '{best_column}' contains {data_type} data. Skipping encoded username resolution."
-        )
-    return skip_resolution
-
-
-def _process_csv_rows(
-    reader: csv.DictReader[Any],
-    best_column: str,
-    user_id_column: str | None,
-    output_type: str,
-    env: str | None,
-    skip_resolution: bool,
-) -> list[str | CsvRowData]:
-    """Process CSV rows and extract identifiers.
-
-    Args:
-        reader: CSV DictReader instance
-        best_column: Column to extract data from
-        user_id_column: User ID column for fallback (if available)
-        output_type: Type of output desired
-        env: Environment for Auth0 API resolution
-        skip_resolution: Whether to skip encoded username resolution
-
-    Returns:
-        List of identifiers or CsvRowData objects
-    """
-    identifiers = []
-
-    for row in reader:
-        if best_column in row:
-            identifier = _create_identifier_record(
-                row, best_column, user_id_column, output_type, env, skip_resolution
-            )
-            if identifier:
-                identifiers.append(identifier)
-
-    return identifiers
-
-
 def _create_identifier_record(
-    row: dict[str, str],
-    best_column: str,
-    user_id_column: str | None,
-    output_type: str,
-    env: str | None,
-    skip_resolution: bool,
+    row: dict[str, str], best_column: str, user_id_column: str | None
 ) -> str | CsvRowData | None:
     """Create an identifier record from a CSV row.
 
     Args:
         row: CSV row data
         best_column: Column to extract data from
-        user_id_column: User ID column for fallback (if available)
-        output_type: Type of output desired
-        env: Environment for Auth0 API resolution
-        skip_resolution: Whether to skip encoded username resolution
+        user_id_column: User ID column to fall back to (if available)
 
     Returns:
-        Identifier string, CsvRowData object, or None if empty
+        Identifier string, CsvRowData object, or None if the row has neither
     """
-    # Preserve encoded usernames if we're looking for username output and found username column
-    preserve_encoded = skip_resolution and output_type == "username"
-    env_for_cleaning = None if skip_resolution else env
-    cleaned = clean_identifier(row[best_column], env_for_cleaning, preserve_encoded)
+    cleaned = clean_identifier(row.get(best_column) or "", preserve_encoded=True)
+    if not user_id_column:
+        return cleaned or None
 
-    if not cleaned:
-        return None
-
-    # If we have Auth0 API env and user_id column, store row data for enhanced processing
-    if env and user_id_column and user_id_column in row:
-        # Sanitize user_id from CSV row
-        user_id = (
-            SecurityValidator.sanitize_user_input(row[user_id_column])
-            if row[user_id_column]
-            else None
-        )
-        return CsvRowData(identifier=cleaned, user_id=user_id, row_data=dict(row))
-    else:
-        return cleaned
+    user_id = clean_identifier(row.get(user_id_column) or "") or None
+    identifier = cleaned or user_id
+    return CsvRowData(identifier, user_id, dict(row)) if identifier else None
 
 
-def _should_skip_resolution(best_column: str, output_type: str) -> bool:
-    """Determine if we should skip encoded username resolution.
+def _is_username_column(best_column: str, output_type: str) -> bool:
+    """Check if usernames are wanted and the column already has them.
 
-    Args:
-        best_column: The selected column name
-        output_type: Type of output desired
-
-    Returns:
-        True if resolution should be skipped
+    Its values are then used as they are, also if they look like an email.
     """
-    if output_type == "username" and best_column and "user_name" in best_column.lower():
-        return True
-    elif output_type == "email" and best_column and "email" in best_column.lower():
-        return True
+    return output_type == "username" and "user_name" in best_column.lower()
 
-    return False
+
+def _has_output_type(identifier: str, output_type: str) -> bool:
+    """Check if an identifier already is of the requested type."""
+    if output_type == "user_id":
+        return _is_user_id(identifier)
+    if output_type == "email":
+        return looks_like_email(identifier)
+    return "@" not in identifier and not _is_user_id(identifier)
 
 
 def _check_if_data_available(
     identifiers: list[str | CsvRowData], output_type: str
 ) -> bool:
-    """Check if the identifiers already contain the requested data type.
+    """Check if every identifier already is of the requested type.
 
     Args:
         identifiers: List of identifiers from CSV or CsvRowData
@@ -555,42 +522,10 @@ def _check_if_data_available(
     Returns:
         True if data is already in the correct format
     """
-    if not identifiers:
-        return False
-
-    # Sample the first few identifiers to determine type
-    sample_size = min(5, len(identifiers))
-    sample = identifiers[:sample_size]
-
-    # Extract actual identifiers from CsvRowData if needed
-    sample_identifiers = [
-        item.identifier if isinstance(item, CsvRowData) else item for item in sample
-    ]
-
-    if output_type == "email":
-        # Check if most samples are email addresses
-        email_count = sum(
-            1
-            for item in sample_identifiers
-            if "@" in item and not item.startswith(AUTH0_USER_ID_PREFIXES)
-        )
-        return email_count >= len(sample_identifiers) * 0.8  # 80% threshold
-    elif output_type == "user_id":
-        # Check if most samples are Auth0 user IDs
-        user_id_count = sum(
-            1 for item in sample_identifiers if item.startswith(AUTH0_USER_ID_PREFIXES)
-        )
-        return user_id_count >= len(sample_identifiers) * 0.8
-    elif output_type == "username":
-        # Check if samples look like usernames (not emails, not user_ids)
-        username_count = sum(
-            1
-            for item in sample_identifiers
-            if "@" not in item and not item.startswith(AUTH0_USER_ID_PREFIXES)
-        )
-        return username_count >= len(sample_identifiers) * 0.8
-
-    return False
+    return bool(identifiers) and all(
+        _has_output_type(identifier, output_type)
+        for identifier in _extract_final_identifiers(identifiers)
+    )
 
 
 def extract_identifiers_from_csv(
@@ -610,91 +545,103 @@ def extract_identifiers_from_csv(
     Returns:
         List of cleaned identifiers
     """
+    return clean_identifier_file(filename, env, output_type, interactive).identifiers
+
+
+def clean_identifier_file(
+    filename: str,
+    env: str | None = None,
+    output_type: str = "user_id",
+    interactive: bool = True,
+) -> CleanupResult:
+    """Read a CSV file or a plain list and convert its user identifiers.
+
+    Args:
+        filename: Input file path
+        env: Environment for Auth0 API resolution (dev/prod)
+        output_type: Type of output desired (username|email|user_id)
+        interactive: Whether to prompt user for input
+
+    Returns:
+        CleanupResult: All identifiers, and the ones that could not be converted.
+        Both are empty if the file could not be read.
+    """
     try:
         with safe_file_read(filename) as infile:
-            # Detect file type and process accordingly
-            identifiers, skip_resolution = _detect_and_process_file(
-                infile, output_type, env
+            content = _detect_and_process_file(infile, output_type)
+        result = _handle_post_processing(content, output_type, env, interactive)
+        if content.rows_without_value:
+            user_output(
+                f"\n{len(content.rows_without_value)} row(s) have no identifier "
+                f"and are not in the output: {', '.join(content.rows_without_value)}",
+                style="warning",
             )
-
-            # Handle post-processing (conversion, extraction)
-            return _handle_post_processing(
-                identifiers, skip_resolution, output_type, env, interactive
-            )
+        return CleanupResult(
+            result.identifiers, [*result.unresolved, *content.rows_without_value]
+        )
 
     except FileOperationError as e:
         print_error(f"Error reading file {filename}: {e}")
-        return []
+        return CleanupResult([], [])
     except csv.Error as e:
         print_error(f"CSV parsing error in {filename}: {e}")
-        return []
+        return CleanupResult([], [])
     except Exception as e:
         print_error(f"Unexpected error processing file {filename}: {e}")
-        return []
+        return CleanupResult([], [])
 
 
-def _detect_and_process_file(
-    infile: TextIO, output_type: str, env: str | None
-) -> tuple[list[str | CsvRowData], bool]:
+def _detect_and_process_file(infile: TextIO, output_type: str) -> FileContent:
     """Detect file type and process accordingly.
 
     Args:
         infile: File object to read from
         output_type: Type of output desired (username|email|user_id)
-        env: Environment for Auth0 API resolution
 
     Returns:
-        Tuple of (identifiers/row_data list, skip_resolution flag)
+        FileContent: What was read from the file
     """
     # Store position and read first line
     start_pos = infile.tell()
     first_line = infile.readline()
     if not first_line:
-        return [], False
-
-    # Detect file type
-    file_type = _detect_file_type(first_line)
+        return FileContent([])
 
     # Reset file position
     infile.seek(start_pos)
 
-    if file_type == "plain_text":
-        plain_identifiers = _process_plain_text(infile, env)
-        # Convert to tuple format for consistency
-        return cast(list[str | CsvRowData], plain_identifiers), False
-    else:
-        return _process_csv_file(infile, output_type, env)
+    if _detect_file_type(first_line) == "plain_text":
+        return _process_plain_text(infile, output_type)
+    return _process_csv_file(infile, output_type)
 
 
 def _handle_post_processing(
-    identifiers: list[str | CsvRowData],
-    skip_resolution: bool,
+    content: FileContent,
     output_type: str,
     env: str | None,
     interactive: bool,
-) -> list[str]:
+) -> CleanupResult:
     """Handle post-processing of identifiers including conversion and extraction.
 
     Args:
-        identifiers: List of identifiers or CsvRowData
-        skip_resolution: Whether resolution was skipped
+        content: What was read from the file
         output_type: Type of output desired
         env: Environment for Auth0 API
         interactive: Whether to prompt user for input
 
     Returns:
-        Final list of processed identifiers
+        CleanupResult: Processed identifiers, and the ones not converted
     """
-    # Handle conversion if needed
-    if _needs_conversion(skip_resolution, identifiers, output_type):
-        return _handle_conversion(identifiers, output_type, env, interactive)
-    elif not skip_resolution and _check_if_data_available(identifiers, output_type):
+    identifiers = content.identifiers
+    if not content.keep_as_is:
+        if not _check_if_data_available(identifiers, output_type):
+            return _handle_conversion(identifiers, output_type, env, interactive)
         print_info(
             f"CSV already contains {output_type} data. No Auth0 API calls needed."
         )
 
     # Extract just the identifiers from CsvRowData objects for final output
-    return _extract_final_identifiers(identifiers)
+    return CleanupResult(_extract_final_identifiers(identifiers), [])
 
 
 def _extract_final_identifiers(identifiers: list[str | CsvRowData]) -> list[str]:
@@ -712,32 +659,12 @@ def _extract_final_identifiers(identifiers: list[str | CsvRowData]) -> list[str]
     ]
 
 
-def _needs_conversion(
-    skip_resolution: bool, identifiers: list[str | CsvRowData], output_type: str
-) -> bool:
-    """Check if identifiers need conversion to the requested output type.
-
-    Args:
-        skip_resolution: Whether resolution was skipped during CSV processing
-        identifiers: List of identifiers
-        output_type: Requested output type
-
-    Returns:
-        True if conversion is needed
-    """
-    if skip_resolution:
-        return False
-
-    data_already_available = _check_if_data_available(identifiers, output_type)
-    return not data_already_available
-
-
 def _handle_conversion(
     identifiers: list[str | CsvRowData],
     output_type: str,
     env: str | None = None,
     interactive: bool = True,
-) -> list[str]:
+) -> CleanupResult:
     """Handle conversion of identifiers to requested output type.
 
     Args:
@@ -747,7 +674,9 @@ def _handle_conversion(
         interactive: Whether to prompt user for input
 
     Returns:
-        Converted identifiers list
+        CleanupResult: Converted identifiers, and the ones not converted. No
+        conversion was tried if the user declined it, so then nothing is
+        unresolved.
     """
     if env:
         return _convert_to_output_type(identifiers, output_type, env)
@@ -763,10 +692,28 @@ def _handle_conversion(
             return _convert_to_output_type(identifiers, output_type, chosen_env)
         print_info("Skipping Auth0 data fetch. Using original identifiers.")
     # Non-interactive mode or user declined - return original identifiers
-    return [
-        item.identifier if isinstance(item, CsvRowData) else item
-        for item in identifiers
+    return CleanupResult(
+        _decode_without_lookup(_extract_final_identifiers(identifiers)), []
+    )
+
+
+def _decode_without_lookup(identifiers: list[str]) -> list[str]:
+    """Decode encoded usernames when there is no tenant to look them up in."""
+    decoded = [clean_identifier(identifier) for identifier in identifiers]
+    changed = [
+        f"{old} -> {new}"
+        for old, new in zip(identifiers, decoded, strict=True)
+        if old != new
     ]
+    if changed:
+        user_output(
+            f"\n{len(changed)} encoded username(s) were decoded without looking "
+            "them up in Auth0. This is a guess, so check them:",
+            style="warning",
+        )
+        for line in changed:
+            user_output(f"  {line}")
+    return decoded
 
 
 def write_identifiers_to_file(
@@ -806,169 +753,163 @@ def _search_user_by_field(
 
     Returns:
         User details dictionary or None if not found
+
+    Raises:
+        UserLookupError: If the lookup failed or several users match
     """
-    if is_auth0_user_id(identifier):
-        # Direct user ID lookup
+    if _is_user_id(identifier):
         return get_user_details(identifier, client)
+
+    if looks_like_email(identifier):
+        users = get_users_by_email(identifier, client)
     else:
-        # Use search API for username lookups
-        result = client.search_users(f'username:"{identifier}"')
+        users = _search_users_by_username(identifier, client)
 
-        if not result.success:
-            return None
-
-        data = result.data if isinstance(result.data, dict) else {}
-        users = data.get("users", [])
-        if users and isinstance(users, list) and len(users) > 0:
-            return cast(dict[str, Any], users[0])
-
-        return None
+    # The same email or username can exist in several connections, and these
+    # can be different people. Don't guess which one is meant.
+    if len(users) > 1:
+        user_ids = ", ".join(str(user.get("user_id")) for user in users)
+        raise UserLookupError(f"matches several users: {user_ids}")
+    return users[0] if users else None
 
 
-def _extract_output_value(
-    user_details: dict[str, Any], output_type: str, fallback: str
-) -> str:
+def _search_users_by_username(
+    username: str, client: Auth0Client
+) -> list[dict[str, Any]]:
+    """Find all users with exactly this username, ignoring case.
+
+    Raises:
+        UserLookupError: If the search failed
+    """
+    # A quote in the input would end the value and could add other search terms
+    escaped = username.replace("\\", "\\\\").replace('"', '\\"')
+    result = client.search_users(f'username:"{escaped}"')
+    if not result.success or not isinstance(result.data, dict):
+        raise UserLookupError(
+            "lookup failed", result.error_message or "unreadable response"
+        )
+
+    # The result decides which user a later run changes, so check it here too
+    return [
+        user
+        for user in result.data.get("users") or []
+        if str(user.get("username") or "").lower() == username.lower()
+    ]
+
+
+def _extract_output_value(user_details: dict[str, Any], output_type: str) -> str | None:
     """Extract the requested value from user details.
 
     Args:
         user_details: User details from Auth0 API
         output_type: Requested output type (email|username|user_id)
-        fallback: Fallback value if extraction fails
 
     Returns:
-        Extracted value or fallback
+        The value, or None if the user doesn't have it. A user without a
+        username gets their email instead.
     """
-    if output_type == "email":
-        email = user_details.get("email")
-        return email if email is not None and isinstance(email, str) else fallback
-    elif output_type == "username":
-        username = user_details.get("username")
-        if username is not None and isinstance(username, str):
-            return username
-        # Fallback to email if username is not available or not a string
-        email = user_details.get("email")
-        return email if email is not None and isinstance(email, str) else fallback
-    elif output_type == "user_id":
-        user_id = user_details.get("user_id")
-        return user_id if user_id is not None and isinstance(user_id, str) else fallback
-    else:
-        return fallback
+    keys = ("username", "email") if output_type == "username" else (output_type,)
+    for key in keys:
+        value = user_details.get(key)
+        if value and isinstance(value, str):
+            return value
+    return None
 
 
-def _extract_identifier_data(item: str | CsvRowData) -> tuple[str, str | None]:
-    """Extract identifier and fallback user_id from item.
+def _find_user(item: str | CsvRowData, client: Auth0Client) -> dict[str, Any]:
+    """Look up the user of a row, by its identifier and then by its user ID.
 
     Args:
         item: Identifier string or CsvRowData with fallback user_id
-
-    Returns:
-        Tuple of (identifier, fallback_user_id)
-    """
-    if isinstance(item, CsvRowData):
-        return item.identifier, item.user_id
-    else:
-        return item, None
-
-
-def _get_user_details_with_fallback(
-    identifier: str, fallback_user_id: str | None, client: Auth0Client, env: str
-) -> dict[str, Any] | None:
-    """Get user details with fallback strategy.
-
-    Args:
-        identifier: Original identifier
-        fallback_user_id: Fallback user ID to try if primary lookup fails
         client: Auth0 API client
-        env: Environment for Auth0 API
 
     Returns:
-        User details dict or None if not found
+        User details
+
+    Raises:
+        UserLookupError: If the user could not be determined
     """
-    # Check if identifier is an encoded username (before cleaning)
-    is_encoded_username = "_at_" in identifier or "__" in identifier
+    identifier = item.identifier if isinstance(item, CsvRowData) else item
+    fallback_user_id = item.user_id if isinstance(item, CsvRowData) else None
+    problem = UserLookupError("no such user")
+    try:
+        user = _search_user_by_field(identifier, client)
+    except UserLookupError as e:
+        user, problem = None, e
 
-    # Clean the identifier
-    cleaned_identifier = clean_identifier(identifier, env)
-
-    # Try primary lookup
-    user_details = None
-    if is_auth0_user_id(cleaned_identifier):
-        user_details = get_user_details(cleaned_identifier, client)
-    else:
-        # For encoded usernames, search by the original encoded value as username
-        search_value = identifier if is_encoded_username else cleaned_identifier
-        user_details = _search_user_by_field(search_value, client)
-
-    # Try fallback if primary lookup failed
-    if not user_details and fallback_user_id and is_auth0_user_id(fallback_user_id):
+    if user is None and fallback_user_id and _is_user_id(fallback_user_id):
         print_info(
             f"Primary lookup failed for '{identifier}', trying fallback user_id: {fallback_user_id}"
         )
-        user_details = get_user_details(fallback_user_id, client)
-
-    return user_details
-
-
-def _handle_conversion_result(
-    user_details: dict[str, Any] | None,
-    output_type: str,
-    identifier: str,
-    item: str | CsvRowData,
-) -> str:
-    """Handle conversion result extraction.
-
-    Args:
-        user_details: User details from Auth0 API or None
-        output_type: Requested output type
-        identifier: Original identifier
-        item: Original item for fallback
-
-    Returns:
-        Converted identifier or original if conversion fails
-    """
-    if user_details:
-        return _extract_output_value(user_details, output_type, identifier)
-    else:
-        return identifier
+        user = get_user_details(fallback_user_id, client)
+    if user is None:
+        raise problem
+    return user
 
 
 def _convert_single_identifier(
-    item: str | CsvRowData,
-    idx: int,
-    output_type: str,
-    client: Auth0Client,
-    env: str,
+    item: str | CsvRowData, output_type: str, client: Auth0Client
 ) -> str:
-    """Convert a single identifier to the requested output type with fallback support.
+    """Convert a single identifier to the requested output type.
 
     Args:
         item: Identifier string or CsvRowData with fallback user_id
-        idx: Current index (1-based)
         output_type: Requested output type
         client: Auth0 API client
-        env: Environment for Auth0 API
 
     Returns:
-        Converted identifier or original if conversion fails
+        Converted identifier
+
+    Raises:
+        UserLookupError: If it could not be converted
+        ValueError: If the user ID is malformed
     """
-    try:
-        identifier, fallback_user_id = _extract_identifier_data(item)
+    identifier = item.identifier if isinstance(item, CsvRowData) else item
+    if _has_output_type(identifier, output_type):
+        return identifier
 
-        user_details = _get_user_details_with_fallback(
-            identifier, fallback_user_id, client, env
-        )
+    value = _extract_output_value(_find_user(item, client), output_type)
+    if value is None:
+        raise UserLookupError(f"the user has no {output_type}")
+    return value
 
-        return _handle_conversion_result(user_details, output_type, identifier, item)
 
-    except Exception as e:
-        print_warning(f"Error converting identifier {identifier}: {e}")
-        return identifier if isinstance(item, str) else item.identifier
+def _convert_each(
+    items: list[str | CsvRowData], output_type: str, client: Auth0Client
+) -> tuple[list[str], dict[str, str]]:
+    """Convert identifiers one by one, and keep those that can't be converted.
+
+    Once Auth0 refuses the access token, the rest is kept without a lookup. The
+    values converted until then are still returned.
+
+    Returns:
+        Tuple of (converted, problems): all values in their original order, and
+        the reason for each one that was not converted
+    """
+    converted: list[str] = []
+    problems: dict[str, str] = {}
+    token_refused = False
+    for item in items:
+        original = item.identifier if isinstance(item, CsvRowData) else item
+        if token_refused and not _has_output_type(original, output_type):
+            converted.append(original)
+            problems[original] = "not looked up, because Auth0 refused the token"
+            continue
+        try:
+            converted.append(_convert_single_identifier(item, output_type, client))
+        except (AuthenticationError, UserLookupError, ValueError) as e:
+            token_refused = isinstance(e, AuthenticationError)
+            converted.append(original)
+            problems[original] = str(e)
+    return converted, problems
 
 
 def _convert_to_output_type(
     identifiers: list[str | CsvRowData], output_type: str, env: str
-) -> list[str]:
+) -> CleanupResult:
     """Convert identifiers to the requested output type using Auth0 API.
+
+    An identifier that can't be converted is kept as it is and reported.
 
     Args:
         identifiers: List of user identifiers (emails, user_ids, etc.) or CsvRowData with fallback
@@ -976,29 +917,24 @@ def _convert_to_output_type(
         env: Environment for Auth0 API calls
 
     Returns:
-        List of converted identifiers
+        CleanupResult: Converted identifiers, and the ones not converted
     """
     print_info(f"Fetching {output_type} data from Auth0 API...")
+    originals = _extract_final_identifiers(identifiers)
 
-    # Get Auth0 credentials and create client
     try:
-        token = get_access_token(env)
-        base_url = get_base_url(env)
-        client = create_client_from_token(token, base_url, env)
+        client = _client_for_env(env)
     except Exception as e:
         print_error(f"Error getting Auth0 credentials: {e}")
-        return [
-            item.identifier if isinstance(item, CsvRowData) else item
-            for item in identifiers
-        ]
+        return CleanupResult(originals, originals)
 
-    # Process each identifier
-    converted = []
-
-    for idx, item in enumerate(identifiers, 1):
-        converted_identifier = _convert_single_identifier(
-            item, idx, output_type, client, env
+    converted, problems = _convert_each(identifiers, output_type, client)
+    if problems:
+        user_output(
+            f"\n{len(problems)} value(s) could not be converted to {output_type} "
+            "and are unchanged in the output:",
+            style="warning",
         )
-        converted.append(converted_identifier)
-
-    return converted
+        for original, problem in problems.items():
+            user_output(f"  {original}: {problem}")
+    return CleanupResult(converted, list(problems))

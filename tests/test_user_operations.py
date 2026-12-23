@@ -1,6 +1,9 @@
 from unittest.mock import MagicMock, call, patch
 
+import pytest
+
 from src.deletepy.core.auth0_client import APIResponse, Auth0Client
+from src.deletepy.core.exceptions import UserLookupError
 from src.deletepy.operations.user_ops import (
     UserOperationOptions,
     _execute_user_operation,
@@ -498,9 +501,8 @@ def test_get_user_id_from_email_api_failure():
         error_message="Internal server error",
     )
 
-    result = get_user_id_from_email("test@example.com", client)
-
-    assert result is None
+    with pytest.raises(UserLookupError):
+        get_user_id_from_email("test@example.com", client)
 
 
 def test_fetch_users_by_email_empty_response():
@@ -520,7 +522,7 @@ def test_fetch_users_by_email_empty_response():
 
 
 def test_fetch_users_by_email_none_response():
-    """Test _fetch_users_by_email handles None data from API."""
+    """A response without a list says nothing about whether the user exists."""
     client = _make_client()
 
     client.get_users_by_email.return_value = APIResponse(
@@ -529,9 +531,8 @@ def test_fetch_users_by_email_none_response():
         data=None,
     )
 
-    result = _fetch_users_by_email("test@example.com", client)
-
-    assert result == []  # Should return empty list for consistency
+    with pytest.raises(UserLookupError):
+        _fetch_users_by_email("test@example.com", client)
 
 
 def test_fetch_users_by_email_request_failure():
@@ -544,9 +545,9 @@ def test_fetch_users_by_email_request_failure():
         error_message="Connection failed",
     )
 
-    result = _fetch_users_by_email("test@example.com", client)
-
-    assert result is None  # Should return None for request failures
+    # None or an empty list would read as "no such user"
+    with pytest.raises(UserLookupError):
+        _fetch_users_by_email("test@example.com", client)
 
 
 def test_fetch_users_by_email_non_list_response():
@@ -559,9 +560,8 @@ def test_fetch_users_by_email_non_list_response():
         data={"error": "Invalid request"},
     )
 
-    result = _fetch_users_by_email("test@example.com", client)
-
-    assert result == []  # Should return empty list for non-list responses
+    with pytest.raises(UserLookupError):
+        _fetch_users_by_email("test@example.com", client)
 
 
 def test_fetch_users_by_email_successful_response():
@@ -654,7 +654,7 @@ def test_revoke_user_sessions_delete_failure():
 
 
 def test_revoke_user_sessions_session_without_id():
-    """Test that sessions without an 'id' key are skipped."""
+    """A session without an 'id' can't be revoked, so it is a failure."""
     client = _make_client()
 
     client.get_user_sessions.return_value = APIResponse(
@@ -666,8 +666,7 @@ def test_revoke_user_sessions_session_without_id():
 
     result = revoke_user_sessions("auth0|test_user_id", client)
 
-    # Only the valid session should be deleted, and the skip is not a failure
-    assert result is True
+    assert result is False
     client.delete_session.assert_called_once_with("session1")
 
 
@@ -770,7 +769,7 @@ def test_get_user_details_not_found():
     assert result is None
 
 
-def test_get_user_details_none_data():
+def test_get_user_details_without_data_is_a_failed_lookup():
     client = _make_client()
 
     client.get_user.return_value = APIResponse(
@@ -779,9 +778,8 @@ def test_get_user_details_none_data():
         data=None,
     )
 
-    result = get_user_details("auth0|test_user_id", client)
-
-    assert result is None
+    with pytest.raises(UserLookupError):
+        get_user_details("auth0|test_user_id", client)
 
 
 def test_unlink_user_identity_success():
@@ -982,6 +980,8 @@ def test_summary_reports_cumulative_lists_not_session_lists(tmp_path):
     checkpoint.results.force_otp_orphaned = []
     checkpoint.results.failed_users = ["auth0|earlier-failed"]
     checkpoint.results.revocation_incomplete = ["auth0|earlier-partial"]
+    checkpoint.results.rotation_failed_users = ["auth0|earlier-password"]
+    checkpoint.results.users_without_database = []
 
     # Empty tracking_state stands in for a resumed run whose own batches were clean.
     tracking_state = {
@@ -1004,15 +1004,12 @@ def test_summary_reports_cumulative_lists_not_session_lists(tmp_path):
     assert checkpoint.status == CheckpointStatus.COMPLETED
     assert mock_summary.call_args.args[6] == ["auth0|earlier-run"]
     mock_report.assert_called_once_with(
-        ["auth0|earlier-failed"],
-        "block",
-        checkpoint.checkpoint_id,
-        revocation_incomplete=["auth0|earlier-partial"],
+        checkpoint.results, "block", checkpoint.checkpoint_id
     )
 
 
 def _summary_output(**kwargs) -> str:
-    """Render _print_user_operation_summary and capture its warning lines."""
+    """Render _print_user_operation_summary and capture its lines."""
     from src.deletepy.operations.user_ops import _print_user_operation_summary
 
     defaults = {
@@ -1028,10 +1025,9 @@ def _summary_output(**kwargs) -> str:
     lines: list[str] = []
     with (
         patch(
-            "src.deletepy.operations.user_ops.print_warning",
+            "src.deletepy.operations.user_ops.user_output",
             side_effect=lambda msg, *a, **kw: lines.append(str(msg)),
         ),
-        patch("src.deletepy.operations.user_ops.print_info"),
     ):
         _print_user_operation_summary(**defaults)
     return "\n".join(lines)
@@ -1119,11 +1115,12 @@ def test_failed_users_record_resolved_id_not_email():
 
 
 def test_report_failed_users_does_nothing_when_clean(tmp_path, monkeypatch):
+    from src.deletepy.models.checkpoint import ProcessingResults
     from src.deletepy.operations.user_ops import _report_failed_users
 
     monkeypatch.chdir(tmp_path)
     with patch("src.deletepy.operations.user_ops.print_warning") as mock_warning:
-        _report_failed_users([], "delete", "abc")
+        _report_failed_users(ProcessingResults(), "delete", "abc")
 
     mock_warning.assert_not_called()
     assert list(tmp_path.iterdir()) == []
@@ -1132,6 +1129,7 @@ def test_report_failed_users_does_nothing_when_clean(tmp_path, monkeypatch):
 def test_report_failed_users_survives_unwritable_retry_file(tmp_path, monkeypatch):
     """The failed IDs are still printed if the retry file cannot be written."""
     from src.deletepy.core.exceptions import FileOperationError
+    from src.deletepy.models.checkpoint import ProcessingResults
     from src.deletepy.operations.user_ops import _report_failed_users
 
     monkeypatch.chdir(tmp_path)
@@ -1147,7 +1145,9 @@ def test_report_failed_users_survives_unwritable_retry_file(tmp_path, monkeypatc
         ),
         patch("src.deletepy.operations.user_ops.print_error") as mock_error,
     ):
-        _report_failed_users(["auth0|1"], "block", "abc")
+        _report_failed_users(
+            ProcessingResults(failed_users=["auth0|1"]), "block", "abc"
+        )
 
     assert any("auth0|1" in line for line in lines)
     mock_error.assert_called_once()
@@ -1175,24 +1175,11 @@ def test_process_and_update_batch_merges_failed_users_across_batches(tmp_path):
     items = ["auth0|1", "auth0|2", "auth0|3", "auth0|4"]
     manager, checkpoint = _failed_users_checkpoint(tmp_path, items)
     tracking_state = _initialize_batch_processing_state()
-    batch_results = [
-        {
-            "processed_count": 1,
-            "skipped_count": 1,
-            "failed_users": ["auth0|2"],
-            "handled_items": items[:2],
-        },
-        {
-            "processed_count": 1,
-            "skipped_count": 1,
-            "failed_users": ["auth0|3"],
-            "handled_items": items[2:],
-        },
-    ]
+    failing = {"auth0|2", "auth0|3"}
 
     with patch(
-        "src.deletepy.operations.user_ops._process_user_batch",
-        side_effect=batch_results,
+        "src.deletepy.operations.user_ops._block_user_steps",
+        side_effect=lambda user_id, _client: (user_id not in failing, True),
     ):
         for batch in (items[:2], items[2:]):
             _process_and_update_batch(
@@ -1247,7 +1234,7 @@ def test_ctrl_c_mid_batch_keeps_unreached_users_for_resume(tmp_path):
     manager = CheckpointManager(checkpoint_dir=str(tmp_path))
     blocked: list[str] = []
 
-    def block_then_interrupt(user_id, _client, _rotate):
+    def block_then_interrupt(user_id, _client):
         blocked.append(user_id)
         if user_id == "auth0|1":
             _send_ctrl_c()
@@ -1306,7 +1293,7 @@ def test_ctrl_c_during_last_batch_is_not_finalized_as_completed(tmp_path):
 
     manager = CheckpointManager(checkpoint_dir=str(tmp_path))
 
-    def interrupt(user_id, _client, _rotate):
+    def interrupt(user_id, _client):
         _send_ctrl_c()
         return True, True
 
@@ -1343,7 +1330,7 @@ def test_ctrl_c_during_last_user_still_finalizes(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     manager = CheckpointManager(checkpoint_dir=str(tmp_path / "checkpoints"))
 
-    def fail_first_interrupt_last(user_id, _client, _rotate):
+    def fail_first_interrupt_last(user_id, _client):
         if user_id == "auth0|2":
             _send_ctrl_c()
         return user_id != "auth0|1", True
@@ -1383,7 +1370,7 @@ def test_ctrl_c_marks_skipped_and_failed_users_as_handled(tmp_path):
     manager = CheckpointManager(checkpoint_dir=str(tmp_path))
     reached = ["auth0|fail", "missing@example.com", "not-a-valid-id", "auth0|ok"]
 
-    def block(user_id, _client, _rotate):
+    def block(user_id, _client):
         if user_id == "auth0|ok":
             _send_ctrl_c()
         return user_id != "auth0|fail", True
@@ -1539,6 +1526,7 @@ def test_partially_blocked_user_is_reported_as_revocation_incomplete():
 def test_report_failed_users_adds_revocation_incomplete_to_retry_file(
     tmp_path, monkeypatch
 ):
+    from src.deletepy.models.checkpoint import ProcessingResults
     from src.deletepy.operations.user_ops import _report_failed_users
 
     monkeypatch.chdir(tmp_path)
@@ -1548,7 +1536,11 @@ def test_report_failed_users_adds_revocation_incomplete_to_retry_file(
         side_effect=lambda msg, *a, **kw: lines.append(str(msg)),
     ):
         _report_failed_users(
-            ["auth0|1"], "block", "abc", revocation_incomplete=["auth0|2"]
+            ProcessingResults(
+                failed_users=["auth0|1"], revocation_incomplete=["auth0|2"]
+            ),
+            "block",
+            "abc",
         )
 
     assert (tmp_path / "failed_block_abc.txt").read_text() == "auth0|1\nauth0|2\n"
@@ -1581,7 +1573,7 @@ def test_email_resolving_to_unusable_id_is_recorded_as_invalid():
     client.get_users_by_email.return_value = APIResponse(
         success=True, status_code=200, data=[{"user_id": "samlp|shib|abc/def="}]
     )
-    results = {"not_found_users": [], "multiple_users": {}, "invalid_user_ids": []}
+    results = {"invalid_user_ids": [], "failed_users": []}
 
     resolved = _resolve_user_identifier_for_batch("user@example.com", client, results)
 
@@ -1589,6 +1581,7 @@ def test_email_resolving_to_unusable_id_is_recorded_as_invalid():
     assert results["invalid_user_ids"] == [
         "samlp|shib|abc/def= (resolved from user@example.com)"
     ]
+    assert results["failed_users"] == ["user@example.com"]
 
 
 def test_batch_continues_when_a_user_id_is_rejected():

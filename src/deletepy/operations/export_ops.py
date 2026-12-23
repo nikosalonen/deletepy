@@ -1,6 +1,7 @@
 """Export operations for Auth0 user management."""
 
 import csv
+import io
 import os
 from dataclasses import dataclass
 from datetime import datetime
@@ -8,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from ..core.auth0_client import Auth0Client
+from ..core.exceptions import AuthenticationError
 from ..models.checkpoint import (
     Checkpoint,
     CheckpointStatus,
@@ -23,15 +25,19 @@ from ..utils.checkpoint_utils import (
     handle_checkpoint_interruption as _base_checkpoint_interruption,
 )
 from ..utils.checkpoint_utils import (
+    save_checkpoint_or_stop,
     try_load_checkpoint,
 )
 from ..utils.display_utils import live_progress, shutdown_requested
-from ..utils.logging_utils import get_logger, user_output_config
+from ..utils.logging_utils import get_logger, user_output, user_output_config
 from ..utils.output import print_info, print_success, print_warning
 from ..utils.validators import InputValidator
 from .user_ops import get_user_details, get_user_email, get_users_by_email
 
 logger = get_logger(__name__)
+
+# CSV status of a user whose lookup failed. Their data is unknown, not missing.
+_ERROR_STATUS = "Error (see logs)"
 
 
 @dataclass
@@ -159,11 +165,6 @@ def _fetch_user_data(
         # Email lookup - use get_users_by_email to get full user data in one call
         users = get_users_by_email(email, client, connection)
 
-        if users is None:
-            # Request failed
-            counters["error_count"] += 1
-            return [], counters
-
         if not users:
             counters["not_found_count"] += 1
             return [], counters
@@ -174,6 +175,8 @@ def _fetch_user_data(
         counters["processed_count"] += 1
         return users, counters
 
+    except AuthenticationError:
+        raise
     except Exception as e:
         logger.error(
             "Error processing email %s: %s",
@@ -232,6 +235,8 @@ def _process_email_batch(
             if not user_data_list and email_counters["not_found_count"] > 0:
                 csv_row = _build_csv_data_dict(email, "", None, "Not Found")
                 csv_data.append(csv_row)
+            elif not user_data_list:
+                csv_data.append(_build_csv_data_dict(email, "", None, _ERROR_STATUS))
 
             advance()
 
@@ -409,7 +414,7 @@ def export_users_last_login_to_csv_with_checkpoints(
     checkpoint = _load_or_create_export_checkpoint(emails, config, checkpoint_manager)
 
     # Save initial checkpoint
-    checkpoint_manager.save_checkpoint(checkpoint)
+    save_checkpoint_or_stop(checkpoint_manager, checkpoint)
 
     try:
         return _process_export_with_checkpoints(
@@ -582,6 +587,55 @@ def _handle_export_error(
     )
 
 
+def _prepare_output_file(checkpoint: Checkpoint) -> bool:
+    """Get the CSV file ready for the next batch.
+
+    Returns:
+        bool: True if the batch starts a new file, which needs a header
+
+    Raises:
+        ValueError: If the checkpoint has no output file
+    """
+    output_file = checkpoint.config.output_file
+    if output_file is None:
+        raise ValueError(
+            "output_file should be validated during checkpoint creation/loading"
+        )
+    if checkpoint.progress.current_batch == 0 or not os.path.exists(output_file):
+        return True
+    _drop_unsaved_rows(checkpoint, output_file)
+    return False
+
+
+def _drop_unsaved_rows(checkpoint: Checkpoint, output_file: str) -> None:
+    """Remove rows that were written after the checkpoint was last saved.
+
+    Their users are still waiting in the checkpoint, so they are exported again.
+    If the file has rows of anyone else, somebody edited it and it is left alone.
+    """
+    saved_size = checkpoint.output_size
+    if saved_size is None or os.path.getsize(output_file) <= saved_size:
+        return
+
+    with open(output_file, "r+b") as csvfile:
+        csvfile.seek(saved_size)
+        added = csvfile.read().decode("utf-8", errors="replace")
+        rows = list(csv.reader(io.StringIO(added, newline="")))
+        # A full disk can cut off the last row, so its user is not readable
+        complete_rows = rows if added.endswith("\n") else rows[:-1]
+        # The input is in one of the first two columns. For a last login export by
+        # user ID that is the second one, because the first has the user's email.
+        waiting = set(checkpoint.remaining_items)
+        if all(waiting.intersection(row[:2]) for row in complete_rows if row):
+            csvfile.truncate(saved_size)
+            print_info(f"Removed {len(rows)} unsaved rows, to export them again")
+            return
+    print_warning(
+        f"{output_file} was edited after the last checkpoint, so nothing was "
+        "removed from it. Some users can be in it twice."
+    )
+
+
 def _process_export_with_checkpoints(
     checkpoint: Checkpoint,
     client: Auth0Client,
@@ -599,19 +653,9 @@ def _process_export_with_checkpoints(
     """
     batch_size = checkpoint.progress.batch_size
 
-    # Validate output_file is not None (should be guaranteed by validation)
-    if checkpoint.config.output_file is None:
-        raise ValueError(
-            "output_file should be validated during checkpoint creation/loading"
-        )
-
+    write_headers = _prepare_output_file(checkpoint)
     print_info(f"Processing {len(checkpoint.remaining_items)} remaining emails...")
-
-    # Determine starting batch number and write mode
     current_batch_num = checkpoint.progress.current_batch + 1
-    write_headers = (
-        current_batch_num == 1 or not Path(checkpoint.config.output_file).exists()
-    )
 
     # Process remaining emails in batches
     remaining_emails = checkpoint.remaining_items.copy()
@@ -685,6 +729,9 @@ def _process_single_export_batch(
         "not_found_count": batch_counters.get("not_found_count", 0),
         "multiple_users_count": batch_counters.get("multiple_users_count", 0),
         "error_count": batch_counters.get("error_count", 0),
+        "failed_users": [
+            row["email"] for row in batch_csv_data if row["status"] == _ERROR_STATUS
+        ],
     }
 
     checkpoint_manager.update_checkpoint_progress(
@@ -692,7 +739,8 @@ def _process_single_export_batch(
         processed_items=batch_emails,
         results_update=results_update,
     )
-    checkpoint_manager.save_checkpoint(checkpoint)
+    checkpoint.output_size = os.path.getsize(output_file)
+    save_checkpoint_or_stop(checkpoint_manager, checkpoint)
     return None
 
 
@@ -725,61 +773,29 @@ def _generate_export_summary_from_checkpoint(
     results = checkpoint.results
     config = checkpoint.config
 
-    print_success("\nExport Summary:", operation="export_summary")
-    print_info(
-        f"Total emails processed: {checkpoint.progress.current_item}",
-        operation="export_summary",
-        total_processed=checkpoint.progress.current_item,
-    )
-    print_info(
-        f"Successfully processed: {results.processed_count}",
-        operation="export_summary",
-        processed_count=results.processed_count,
-    )
-    print_info(
-        f"Not found: {results.not_found_count}",
-        operation="export_summary",
-        not_found_count=results.not_found_count,
-    )
-    print_info(
-        f"Multiple users: {results.multiple_users_count}",
-        operation="export_summary",
-        multiple_users_count=results.multiple_users_count,
-    )
-    print_info(
-        f"Errors: {results.error_count}",
-        operation="export_summary",
-        error_count=results.error_count,
-    )
-
+    user_output("\nExport Summary:", style="header")
+    user_output(f"Total emails processed: {checkpoint.progress.current_item}")
+    user_output(f"Successfully processed: {results.processed_count}")
+    user_output(f"Not found: {results.not_found_count}")
+    user_output(f"Multiple users: {results.multiple_users_count}")
     if config.connection_filter:
-        print_info(
-            f"Connection filter: {config.connection_filter}",
-            operation="export_summary",
-            connection_filter=config.connection_filter,
+        user_output(f"Connection filter: {config.connection_filter}")
+    _print_export_result(checkpoint, output_file)
+
+
+def _print_export_result(checkpoint: Checkpoint, output_file: str) -> None:
+    """Print the lookup failures, the output file and the success rate."""
+    failed_count = len(checkpoint.results.failed_users)
+    if failed_count:
+        user_output(
+            f"Failed lookups: {failed_count}. Their rows have the status "
+            f"'{_ERROR_STATUS}'.",
+            style="error",
         )
-
-    print_info(
-        f"Output file: {output_file}",
-        operation="export_summary",
-        output_file=output_file,
-    )
-
-    # Calculate total CSV rows (might include multiple users per email)
-    total_csv_rows = results.processed_count + results.not_found_count
-    print_info(
-        f"Total CSV rows: {total_csv_rows}",
-        operation="export_summary",
-        total_csv_rows=total_csv_rows,
-    )
-
+    user_output(f"Output file: {output_file}")
     success_rate = checkpoint.get_success_rate()
     if success_rate > 0:
-        print_info(
-            f"Success rate: {success_rate:.1f}%",
-            operation="export_summary",
-            success_rate=success_rate,
-        )
+        user_output(f"Success rate: {success_rate:.1f}%")
 
 
 @dataclass
@@ -828,7 +844,7 @@ def fetch_emails_with_checkpoints(
     checkpoint = _load_or_create_fetch_checkpoint(user_ids, config, checkpoint_manager)
 
     # Save initial checkpoint
-    checkpoint_manager.save_checkpoint(checkpoint)
+    save_checkpoint_or_stop(checkpoint_manager, checkpoint)
 
     try:
         return _process_fetch_emails_with_checkpoints(
@@ -1055,19 +1071,9 @@ def _process_fetch_emails_with_checkpoints(
 
     batch_size = checkpoint.progress.batch_size
 
-    # Validate output_file is not None
-    if checkpoint.config.output_file is None:
-        raise ValueError(
-            "output_file should be validated during checkpoint creation/loading"
-        )
-
+    write_headers = _prepare_output_file(checkpoint)
     print_info(f"Processing {len(checkpoint.remaining_items)} remaining user IDs...")
-
-    # Determine starting batch number and write mode
     current_batch_num = checkpoint.progress.current_batch + 1
-    write_headers = (
-        current_batch_num == 1 or not Path(checkpoint.config.output_file).exists()
-    )
 
     # Process remaining user IDs in batches
     remaining_user_ids = checkpoint.remaining_items.copy()
@@ -1141,6 +1147,9 @@ def _process_single_fetch_batch(
         "processed_count": batch_counters.get("processed_count", 0),
         "not_found_count": batch_counters.get("not_found_count", 0),
         "error_count": batch_counters.get("error_count", 0),
+        "failed_users": [
+            row["user_id"] for row in batch_csv_data if row["status"] == _ERROR_STATUS
+        ],
     }
 
     checkpoint_manager.update_checkpoint_progress(
@@ -1148,7 +1157,8 @@ def _process_single_fetch_batch(
         processed_items=batch_user_ids,
         results_update=results_update,
     )
-    checkpoint_manager.save_checkpoint(checkpoint)
+    checkpoint.output_size = os.path.getsize(output_file)
+    save_checkpoint_or_stop(checkpoint_manager, checkpoint)
     return None
 
 
@@ -1226,6 +1236,8 @@ def _fetch_and_build_csv_row(
             "email": "",
             "status": "Not Found",
         }, "not_found_count"
+    except AuthenticationError:
+        raise
     except Exception as e:
         logger.error(
             "Error processing user %s: %s",
@@ -1236,7 +1248,7 @@ def _fetch_and_build_csv_row(
         return {
             "user_id": user_id,
             "email": "",
-            "status": "Error (see logs)",
+            "status": _ERROR_STATUS,
         }, "error_count"
 
 
@@ -1304,38 +1316,8 @@ def _generate_fetch_summary_from_checkpoint(
     """
     results = checkpoint.results
 
-    print_success("\nFetch Emails Summary:", operation="fetch_emails_summary")
-    print_info(
-        f"Total user IDs processed: {checkpoint.progress.current_item}",
-        operation="fetch_emails_summary",
-        total_processed=checkpoint.progress.current_item,
-    )
-    print_info(
-        f"Emails found: {results.processed_count}",
-        operation="fetch_emails_summary",
-        processed_count=results.processed_count,
-    )
-    print_info(
-        f"Not found: {results.not_found_count}",
-        operation="fetch_emails_summary",
-        not_found_count=results.not_found_count,
-    )
-    print_info(
-        f"Errors: {results.error_count}",
-        operation="fetch_emails_summary",
-        error_count=results.error_count,
-    )
-
-    print_info(
-        f"Output file: {output_file}",
-        operation="fetch_emails_summary",
-        output_file=output_file,
-    )
-
-    success_rate = checkpoint.get_success_rate()
-    if success_rate > 0:
-        print_info(
-            f"Success rate: {success_rate:.1f}%",
-            operation="fetch_emails_summary",
-            success_rate=success_rate,
-        )
+    user_output("\nFetch Emails Summary:", style="header")
+    user_output(f"Total user IDs processed: {checkpoint.progress.current_item}")
+    user_output(f"Emails found: {results.processed_count}")
+    user_output(f"Not found: {results.not_found_count}")
+    _print_export_result(checkpoint, output_file)

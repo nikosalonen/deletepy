@@ -1,14 +1,18 @@
 """Checkpoint data models for resumable operations."""
 
 import json
-from dataclasses import dataclass, field
+import os
+from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
 from typing import Any
 
 # Current software version for checkpoint compatibility
-CURRENT_VERSION = "1.0.0"
+# 1.1.0 added users found by a search, the --provider filter and the size of an
+# export. Version 1.0.0 would ignore these, so it must refuse such a checkpoint.
+CURRENT_VERSION = "1.1.0"
+_RESUMABLE_VERSIONS = ("1.0.0", CURRENT_VERSION)
 
 
 class OperationType(Enum):
@@ -19,6 +23,7 @@ class OperationType(Enum):
     BATCH_DELETE = "batch_delete"
     BATCH_BLOCK = "batch_block"
     BATCH_REVOKE_GRANTS = "batch_revoke_grants"
+    BATCH_ROTATE_PASSWORD = "batch_rotate_password"
     SOCIAL_UNLINK = "social_unlink"
     CHECK_UNBLOCKED = "check_unblocked"
     CHECK_DOMAINS = "check_domains"
@@ -50,44 +55,42 @@ class ProcessingResults:
     # Blocked, but not every session or grant was revoked
     revocation_incomplete: list[str] = field(default_factory=list)
     failed_users: list[str] = field(default_factory=list)
+    # --rotate-password: the user was blocked or revoked, but has the old password
+    rotation_failed_users: list[str] = field(default_factory=list)
+    # Password rotation: users without a database account have no password
+    users_without_database: list[str] = field(default_factory=list)
+    # check-unblocked: users who are not blocked
+    unblocked_users: list[str] = field(default_factory=list)
+    # unlink-social-ids: users found by the search, kept until they are changed
+    found_users: list[dict[str, Any]] = field(default_factory=list)
+    # unlink-social-ids: deletes and unlinks that did not succeed, one line each
+    failed_social_changes: list[str] = field(default_factory=list)
     errors: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def has_failures(self) -> bool:
+        """True if the run could not do its job for at least one user.
+
+        Users that are skipped on purpose (not found, invalid ID, several
+        accounts for one email) are not failures.
+        """
+        return bool(
+            self.failed_users
+            or self.revocation_incomplete
+            or self.force_otp_failed
+            or self.rotation_failed_users
+            or self.failed_social_changes
+        )
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for JSON serialization."""
-        return {
-            "processed_count": self.processed_count,
-            "skipped_count": self.skipped_count,
-            "error_count": self.error_count,
-            "not_found_count": self.not_found_count,
-            "multiple_users_count": self.multiple_users_count,
-            "not_found_users": self.not_found_users,
-            "invalid_user_ids": self.invalid_user_ids,
-            "multiple_users": self.multiple_users,
-            "force_otp_failed": self.force_otp_failed,
-            "force_otp_orphaned": self.force_otp_orphaned,
-            "revocation_incomplete": self.revocation_incomplete,
-            "failed_users": self.failed_users,
-            "errors": self.errors,
-        }
+        return asdict(self)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ProcessingResults":
-        """Create from dictionary."""
-        return cls(
-            processed_count=data.get("processed_count", 0),
-            skipped_count=data.get("skipped_count", 0),
-            error_count=data.get("error_count", 0),
-            not_found_count=data.get("not_found_count", 0),
-            multiple_users_count=data.get("multiple_users_count", 0),
-            not_found_users=data.get("not_found_users", []),
-            invalid_user_ids=data.get("invalid_user_ids", []),
-            multiple_users=data.get("multiple_users", {}),
-            force_otp_failed=data.get("force_otp_failed", []),
-            force_otp_orphaned=data.get("force_otp_orphaned", []),
-            revocation_incomplete=data.get("revocation_incomplete", []),
-            failed_users=data.get("failed_users", []),
-            errors=data.get("errors", []),
-        )
+        """Create from dictionary. Fields an older version did not save are empty."""
+        known = {f.name for f in fields(cls)}
+        return cls(**{key: value for key, value in data.items() if key in known})
 
 
 @dataclass
@@ -192,7 +195,12 @@ class Checkpoint:
     results: ProcessingResults
     remaining_items: list[str] = field(default_factory=list)
     processed_items: list[str] = field(default_factory=list)
-    version: str = "1.0.0"
+    # True while changes are still to be made after the last item is processed.
+    # unlink-social-ids first looks up every ID and only then changes users.
+    changes_pending: bool = False
+    # Exports: size of the CSV file in bytes when the last batch was saved
+    output_size: int | None = None
+    version: str = CURRENT_VERSION
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for JSON serialization."""
@@ -207,6 +215,8 @@ class Checkpoint:
             "results": self.results.to_dict(),
             "remaining_items": self.remaining_items,
             "processed_items": self.processed_items,
+            "changes_pending": self.changes_pending,
+            "output_size": self.output_size,
             "version": self.version,
         }
 
@@ -252,8 +262,34 @@ class Checkpoint:
             results=ProcessingResults.from_dict(data.get("results", {})),
             remaining_items=data.get("remaining_items", []),
             processed_items=data.get("processed_items", []),
+            changes_pending=data.get("changes_pending", False),
+            output_size=data.get("output_size"),
             version=data.get("version", "1.0.0"),
-        )
+        )._start_over_if_results_are_missing(data.get("results", {}))
+
+    def _start_over_if_results_are_missing(
+        self, saved_results: dict[str, Any]
+    ) -> "Checkpoint":
+        """Check all users again if the file doesn't say who was unblocked.
+
+        An older version didn't save them. A resume would leave them out and
+        could say that all users are blocked.
+        """
+        if (
+            self.operation_type is OperationType.CHECK_UNBLOCKED
+            and self.status is not CheckpointStatus.COMPLETED
+            and "unblocked_users" not in saved_results
+        ):
+            self.start_over()
+        return self
+
+    def start_over(self) -> None:
+        """Forget the results and put every item back, so all are handled again."""
+        self.remaining_items = self.processed_items + self.remaining_items
+        self.processed_items = []
+        self.progress.current_item = 0
+        self.progress.current_batch = 0
+        self.results = ProcessingResults()
 
     def to_json(self) -> str:
         """Convert to JSON string."""
@@ -266,12 +302,20 @@ class Checkpoint:
         return cls.from_dict(data)
 
     def save_to_file(self, file_path: str | Path) -> None:
-        """Save checkpoint to file."""
+        """Save checkpoint to file.
+
+        Writes a temporary file first and then swaps it in, so a crash during
+        the write leaves the previous checkpoint intact.
+        """
         file_path = Path(file_path)
         file_path.parent.mkdir(parents=True, exist_ok=True)
 
-        with open(file_path, "w", encoding="utf-8") as f:
+        temp_path = file_path.with_suffix(".json.tmp")
+        with open(temp_path, "w", encoding="utf-8") as f:
             f.write(self.to_json())
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp_path, file_path)
 
     @classmethod
     def load_from_file(cls, file_path: str | Path) -> "Checkpoint":
@@ -310,15 +354,13 @@ class Checkpoint:
                 CheckpointStatus.FAILED,
                 CheckpointStatus.CANCELLED,
             )
-            and len(self.remaining_items) > 0
+            and (len(self.remaining_items) > 0 or self.changes_pending)
             and self._is_version_compatible()
         )
 
     def _is_version_compatible(self) -> bool:
         """Check if checkpoint version is compatible with current software version."""
-        # For now, we only support exact version match
-        # In the future, this could be extended to support version ranges
-        return self.version == CURRENT_VERSION
+        return self.version in _RESUMABLE_VERSIONS
 
     def get_summary(self) -> dict[str, Any]:
         """Get checkpoint summary."""

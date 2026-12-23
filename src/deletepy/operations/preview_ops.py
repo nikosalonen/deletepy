@@ -7,6 +7,7 @@ from typing import Any
 from rich.panel import Panel
 
 from ..core.auth0_client import Auth0Client
+from ..core.exceptions import AuthenticationError
 from ..utils.auth_utils import looks_like_email, validate_auth0_user_id
 from ..utils.display_utils import (
     live_progress,
@@ -28,7 +29,11 @@ class PreviewResult:
     invalid_user_ids: list[str] = field(default_factory=list)
     not_found_users: list[str] = field(default_factory=list)
     multiple_users: dict[str, list[str]] = field(default_factory=dict)
+    # Users of a block run who are blocked already. The run processes them too
+    # (it revokes their sessions and grants), so they are also in valid_users.
     blocked_users: list[str] = field(default_factory=list)
+    # Users of a rotate-password run who have no database account
+    users_without_database: list[str] = field(default_factory=list)
     errors: list[dict[str, Any]] = field(default_factory=list)
 
     @property
@@ -43,7 +48,7 @@ class PreviewResult:
             len(self.invalid_user_ids)
             + len(self.not_found_users)
             + len(self.multiple_users)
-            + len(self.blocked_users)
+            + len(self.users_without_database)
             + len(self.errors)
         )
 
@@ -66,7 +71,8 @@ def preview_user_operations(
     Args:
         user_ids: List of user IDs/emails to preview
         client: Auth0 API client
-        operation: Operation type ('delete', 'block', 'revoke-grants-only')
+        operation: Operation type ('delete', 'block', 'revoke-grants-only',
+            'rotate-password')
         show_details: Whether to show detailed preview information
 
     Returns:
@@ -109,7 +115,7 @@ def _process_resolved_user(
     client: Auth0Client,
     result: PreviewResult,
 ) -> None:
-    """Fetch user details and classify into valid, blocked, or error."""
+    """Fetch user details and add the user to the valid users or the errors."""
     operation = result.operation
     try:
         user_details = get_user_details(resolved_user_id, client)
@@ -131,7 +137,12 @@ def _process_resolved_user(
             )
             return
 
-        _classify_user_result(resolved_user_id, user_details, result)
+        if operation == "rotate-password" and not _has_password(user_details):
+            result.users_without_database.append(resolved_user_id)
+            return
+        _add_valid_user(resolved_user_id, user_details, result)
+    except AuthenticationError:
+        raise
     except Exception as e:
         print_error(
             f"API error for {original_id}: {e}",
@@ -149,38 +160,33 @@ def _process_resolved_user(
         )
 
 
-def _classify_user_result(
+def _add_valid_user(
     resolved_user_id: str,
     user_details: dict[str, Any],
     result: PreviewResult,
 ) -> None:
-    """Classify a fetched user as valid or blocked and append to result."""
+    """Add a user the real run would process."""
     operation = result.operation
-    email = user_details.get("email", "")
+    email = user_details.get("email") or ""
+    blocked = bool(user_details.get("blocked"))
 
-    if _should_skip_user(user_details, operation):
-        print_info(
-            f"Would skip {resolved_user_id} ({email}) - already in target state",
-            user_id=resolved_user_id,
-            operation=operation,
-        )
+    print_info(
+        f"Would {operation} {resolved_user_id} ({email})",
+        user_id=resolved_user_id,
+        operation=operation,
+    )
+    if blocked and operation == "block":
         result.blocked_users.append(resolved_user_id)
-    else:
-        print_info(
-            f"Would {operation} {resolved_user_id} ({email})",
-            user_id=resolved_user_id,
-            operation=operation,
-        )
-        result.valid_users.append(
-            {
-                "user_id": resolved_user_id,
-                "email": email,
-                "connection": _get_user_connection(user_details),
-                "blocked": user_details.get("blocked", False),
-                "last_login": user_details.get("last_login", ""),
-                "created_at": user_details.get("created_at", ""),
-            }
-        )
+    result.valid_users.append(
+        {
+            "user_id": resolved_user_id,
+            "email": email,
+            "connection": _get_user_connection(user_details),
+            "blocked": blocked,
+            "last_login": user_details.get("last_login", ""),
+            "created_at": user_details.get("created_at", ""),
+        }
+    )
 
 
 def _resolve_user_identifier(
@@ -203,6 +209,8 @@ def _resolve_user_identifier(
                 return None
 
             return resolved_ids[0]
+        except AuthenticationError:
+            raise
         except Exception as e:
             result.errors.append(
                 {
@@ -223,15 +231,12 @@ def _resolve_user_identifier(
     return user_id
 
 
-def _should_skip_user(user_details: dict[str, Any], operation: str) -> bool:
-    """Check if user should be skipped based on current state and operation."""
-    if operation == "block":
-        # Skip if user is already blocked
-        blocked_status = user_details.get("blocked", False)
-        return bool(blocked_status)
-
-    # For delete and revoke-grants-only, we don't skip based on state
-    return False
+def _has_password(user_details: dict[str, Any]) -> bool:
+    """Check if the user has a database account. Only those have a password."""
+    return any(
+        identity.get("provider") == "auth0"
+        for identity in user_details.get("identities") or []
+    )
 
 
 def _get_user_connection(user_details: dict[str, Any]) -> str:
@@ -286,8 +291,11 @@ def _display_preview_results(result: PreviewResult) -> None:
             )
         print_table(table)
 
-    # --- Skipped / errors ---
-    _display_item_table(result.blocked_users, "⚠ Already in target state")
+    # --- Already blocked / skipped / errors ---
+    _display_item_table(
+        result.blocked_users, "⚠ Already blocked, will be processed again"
+    )
+    _display_item_table(result.users_without_database, "⚠ No password, will be skipped")
     _display_item_table(result.not_found_users, "✗ Not found")
     _display_item_table(result.invalid_user_ids, "✗ Invalid user IDs")
     _display_multiple_users(result.multiple_users)
@@ -300,7 +308,8 @@ def _display_item_table(items: list[str], title: str, limit: int = 5) -> None:
         return
 
     table = create_table(title=f"{title} ({len(items)})")
-    table.add_column("Identifier", style="user_id")
+    # Wide enough to keep the title on one line
+    table.add_column("Identifier", style="user_id", min_width=len(title) + 6)
     for item in items[:limit]:
         table.add_row(item)
     if len(items) > limit:
@@ -347,6 +356,7 @@ def preview_social_unlink_operations(
     social_ids: list[str],
     client: Auth0Client,
     show_details: bool = True,
+    provider: str | None = None,
 ) -> dict[str, Any]:
     """Preview what would happen during social identity unlink operations.
 
@@ -354,11 +364,16 @@ def preview_social_unlink_operations(
         social_ids: List of social media IDs to preview
         client: Auth0 API client
         show_details: Whether to show detailed preview information
+        provider: Only match identities of this provider, or None for any
 
     Returns:
         dict: Preview results for social unlink operations
     """
-    from .batch_ops import categorize_users, search_batch_social_ids
+    from .batch_ops import (
+        categorize_users,
+        search_batch_social_ids,
+        warn_about_shared_ids,
+    )
 
     console = get_console()
     console.print(
@@ -367,7 +382,9 @@ def preview_social_unlink_operations(
     )
 
     # Search for users with each social ID
-    found_users, not_found_ids = search_batch_social_ids(social_ids, client)
+    found_users, not_found_ids, failed_ids = search_batch_social_ids(
+        social_ids, client, provider
+    )
 
     # Categorize users
     users_to_delete, identities_to_unlink, auth0_main_protected = categorize_users(
@@ -385,10 +402,12 @@ def preview_social_unlink_operations(
         "identities_to_unlink_list": identities_to_unlink,
         "auth0_main_protected_list": auth0_main_protected,
         "not_found_ids_list": not_found_ids,
+        "failed_ids_list": failed_ids,
     }
 
     if show_details:
         _display_social_preview_results(results)
+        warn_about_shared_ids(users_to_delete + identities_to_unlink)
 
     return results
 
@@ -424,6 +443,7 @@ def _display_social_preview_results(results: dict[str, Any]) -> None:
     _display_social_user_table(
         results["auth0_main_protected_list"], "🛡 Protected (skipped)"
     )
+    _display_item_table(results["failed_ids_list"], "✗ Could not be looked up")
 
 
 def _display_social_user_table(

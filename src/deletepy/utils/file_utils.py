@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, TextIO, cast
 
 from ..core.exceptions import FileOperationError
-from .display_utils import print_error, print_warning
+from .display_utils import print_warning
 
 # Graceful shutdown handler
 shutdown_requested = False
@@ -71,13 +71,14 @@ def validate_file_path(file_path: str, operation: str = "access") -> Path:
 
 @contextmanager
 def safe_file_read(
-    file_path: str, encoding: str = "utf-8"
+    file_path: str, encoding: str = "utf-8-sig"
 ) -> Generator[TextIO, None, None]:
     """Context manager for safe file reading with comprehensive error handling.
 
     Args:
         file_path: Path to the file to read
-        encoding: File encoding (default: utf-8)
+        encoding: File encoding. The default is UTF-8 and drops the byte order
+            mark that Excel and some Windows editors put before the first line.
 
     Yields:
         File object for reading
@@ -166,78 +167,43 @@ def safe_file_write(
 
 
 def read_user_ids(filepath: str) -> list[str]:
-    """Read user IDs from a file with comprehensive validation.
+    """Read user IDs from a file.
 
     Args:
         filepath: Path to file containing user IDs
 
     Returns:
-        List of validated user IDs
+        List of sanitized, non-empty lines
+
+    Raises:
+        FileOperationError: If the file cannot be read
     """
-    from .validators import InputValidator, SecurityValidator
-
-    try:
-        # First validate the file path for security
-        path_result = InputValidator.validate_file_path_secure(filepath)
-        if not path_result.is_valid:
-            print_error(f"Invalid file path {filepath}: {path_result.error_message}")
-            return []
-
-        # Show path warnings if any
-        if path_result.warnings:
-            for warning in path_result.warnings:
-                print_warning(f"File path warning: {warning}")
-
-        user_ids = []
-        with safe_file_read(filepath) as file:
-            for line in file:
-                # Sanitize input first
-                sanitized_line = SecurityValidator.sanitize_user_input(line)
-                if not sanitized_line:
-                    continue
-
-                # Basic validation - let the calling code do specific validation
-                # since this could be emails, user IDs, or other identifiers
-                user_ids.append(sanitized_line)
-
-        return user_ids
-    except FileOperationError as e:
-        print_error(f"Error reading user IDs from {filepath}: {e}")
-        return []
+    return list(read_user_ids_generator(filepath))
 
 
 def read_user_ids_generator(filepath: str) -> Generator[str, None, None]:
-    """Read user IDs from a file as a generator with comprehensive validation.
+    """Read user IDs from a file one at a time.
+
+    The lines can be emails, user IDs or other identifiers, so the caller
+    checks their format.
 
     Args:
         filepath: Path to file containing user IDs
 
     Yields:
-        Validated user IDs one at a time
+        Sanitized, non-empty lines
+
+    Raises:
+        FileOperationError: If the file cannot be read. An unreadable file must
+            not look like an empty one.
     """
-    from .validators import InputValidator, SecurityValidator
+    from .validators import SecurityValidator
 
-    try:
-        # First validate the file path for security
-        path_result = InputValidator.validate_file_path_secure(filepath)
-        if not path_result.is_valid:
-            print_error(f"Invalid file path {filepath}: {path_result.error_message}")
-            return
-
-        # Show path warnings if any
-        if path_result.warnings:
-            for warning in path_result.warnings:
-                print_warning(f"File path warning: {warning}")
-
-        with safe_file_read(filepath) as file:
-            for line in file:
-                # Sanitize input first
-                sanitized_line = SecurityValidator.sanitize_user_input(line)
-                if sanitized_line:
-                    yield sanitized_line
-    except FileOperationError as e:
-        print_error(f"Error reading user IDs from {filepath}: {e}")
-        return
+    with safe_file_read(filepath) as file:
+        for line in file:
+            sanitized_line = SecurityValidator.sanitize_user_input(line)
+            if sanitized_line:
+                yield sanitized_line
 
 
 def setup_signal_handlers() -> None:

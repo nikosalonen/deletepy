@@ -12,16 +12,19 @@ A comprehensive Python tool for managing Auth0 users with support for bulk opera
 - **Block users** - Prevent users from logging in while preserving their data
 - **Revoke sessions** - Force logout from all active sessions (Enterprise plan required)
 - **Revoke application grants** - Invalidate all authorized applications and refresh tokens
+- **Rotate passwords** - Set a new random password, on its own or as part of a block or revoke
 
 ### Advanced Operations
 
 - **Identity unlinking** (`unlink-social-ids`) - Smart social identity management:
   - Unlinks social identities from multi-identity users
   - Deletes users with only the matching social identity
+  - Can be limited to one provider with `--provider`
   - Skips users whose main identity is a database (username and password) account
 - **Revoke-only mode** (`revoke-grants-only`) - Revoke sessions and grants without blocking/deleting
 - **Block status checking** (`check-unblocked`) - Identify users who are not currently blocked
-- **Domain validation** (`check-domains`) - Check email domains against blocklists with optional bulk actions
+- **Password rotation** (`users rotate-password`) - Set a new random password without revoking sessions or grants
+- **Domain validation** (`check-domains`) - Check email domains against the allowed or blocked domains you give
 - **Data export** (`export-last-login`) - Export user last login data to timestamped CSV files
 - **Email fetching** (`fetch-emails`) - Fetch email addresses for given Auth0 user IDs and export to CSV
 - **Credential testing** (`doctor`) - Validate Auth0 API credentials and permissions
@@ -251,19 +254,21 @@ Create a `.env` file with your Auth0 credentials:
 
 ```bash
 # Production credentials
-CLIENT_ID=your_prod_client_id_here
-CLIENT_SECRET=your_prod_client_secret_here
+AUTH0_CLIENT_ID=your_prod_client_id_here
+AUTH0_CLIENT_SECRET=your_prod_client_secret_here
 AUTH0_DOMAIN=your_auth0_domain_here
 URL=your_custom_domain_here
 
 # Development credentials
-DEV_CLIENT_ID=your_dev_client_id_here
-DEV_CLIENT_SECRET=your_dev_client_secret_here
+DEV_AUTH0_CLIENT_ID=your_dev_client_id_here
+DEV_AUTH0_CLIENT_SECRET=your_dev_client_secret_here
 DEV_AUTH0_DOMAIN=your_dev_auth0_domain_here
 DEV_URL=your_dev_custom_domain_here
 ```
 
 There's also a `.env.example` file that you can use as a template.
+
+A value in `.env` wins over an exported shell variable with the same name. DeletePy uses the `.env` file in the current folder, or else the closest one above its own code.
 
 ## Usage
 
@@ -281,7 +286,7 @@ uv run deletepy doctor [dev|prod]
 uv run deletepy check-unblocked users.txt [dev|prod]
 
 # Check email domains for specified users
-uv run deletepy check-domains users.txt [dev|prod]
+uv run deletepy check-domains users.txt [dev|prod] --blocked example.com [--allowed DOMAIN]
 
 # Export user last_login data to CSV
 uv run deletepy export-last-login emails.txt [dev|prod] [--connection CONNECTION]
@@ -290,12 +295,13 @@ uv run deletepy export-last-login emails.txt [dev|prod] [--connection CONNECTION
 uv run deletepy fetch-emails user_ids.txt [dev|prod]
 
 # Find users by social media IDs (unlinks identities or deletes users)
-uv run deletepy unlink-social-ids social_ids.txt [dev|prod] [--dry-run]
+uv run deletepy unlink-social-ids social_ids.txt [dev|prod] [--provider PROVIDER] [--dry-run]
 
 # User management operations
-uv run deletepy users block users.txt [dev|prod] [--dry-run]
+uv run deletepy users block users.txt [dev|prod] [--rotate-password] [--dry-run]
 uv run deletepy users delete users.txt [dev|prod] [--dry-run]
-uv run deletepy users revoke-grants-only users.txt [dev|prod] [--dry-run]
+uv run deletepy users revoke-grants-only users.txt [dev|prod] [--rotate-password] [--dry-run]
+uv run deletepy users rotate-password users.txt [dev|prod] [--dry-run]
 ```
 
 **With Makefile:**
@@ -313,6 +319,18 @@ make run ARGS="export-last-login emails.txt prod"
 deletepy doctor dev
 deletepy users block users.txt dev --dry-run
 ```
+
+### Exit Codes
+
+| Code | Meaning |
+|------|---------|
+| `0` | Every user was handled, or you declined a prompt |
+| `1` | At least one user failed or could not be looked up, the run stopped early, or the command could not run. A dry run follows the same rule |
+| `2` | The command line was not valid |
+
+Lines that are skipped don't change the exit code. These are emails without an account, malformed IDs and emails with several accounts. The summary lists them.
+
+A user ID that doesn't exist counts as a failure in `users delete`, `users block` and `users rotate-password`. So does an email whose account has an ID that DeletePy can't handle.
 
 ## Checkpoint System
 
@@ -372,9 +390,11 @@ deletepy checkpoint list --status active --env prod --details
 # Resume from a specific checkpoint
 deletepy checkpoint resume checkpoint_20241217_142830_export_last_login_dev
 
-# Resume with a different input file (optional)
+# Replace the items that are left with the ones in another file
 deletepy checkpoint resume checkpoint_id --input-file new_users.txt
 ```
+
+`--input-file` drops the items that are still waiting in the checkpoint and processes the new file's lines instead. It shows both counts and asks before it does so. It is refused for `unlink-social-ids`, because the users already found for the old file would still be changed. Start a new run with the new file instead.
 
 **Resume Examples:**
 
@@ -448,6 +468,9 @@ deletepy checkpoint clean --completed --dry-run
 ```bash
 # Clean only failed checkpoints
 deletepy checkpoint clean --failed
+
+# Preview what would be cleaned
+deletepy checkpoint clean --failed --dry-run
 ```
 
 #### Clean Old Checkpoints
@@ -477,10 +500,10 @@ deletepy checkpoint clean --all --dry-run
 
 ```bash
 # Delete a specific checkpoint with confirmation
-deletepy checkpoint delete checkpoint_20241217_142830_export_last_login_dev
+deletepy checkpoint delete-checkpoint checkpoint_20241217_142830_export_last_login_dev
 
 # Delete without confirmation prompt
-deletepy checkpoint delete checkpoint_id --confirm
+deletepy checkpoint delete-checkpoint checkpoint_id --confirm
 ```
 
 ### When Checkpoints Are Created
@@ -492,6 +515,7 @@ Checkpoints are automatically created for these operations:
 | `deletepy users delete` | `batch_delete` | User deletion operations |
 | `deletepy users block` | `batch_block` | User blocking operations |
 | `deletepy users revoke-grants-only` | `batch_revoke_grants` | Grant/session revocation |
+| `deletepy users rotate-password` | `batch_rotate_password` | Password rotation |
 | `deletepy export-last-login` | `export_last_login` | Data export operations |
 | `deletepy fetch-emails` | `fetch_emails` | Email fetching operations |
 | `deletepy check-unblocked` | `check_unblocked` | Status checking operations |
@@ -501,7 +525,11 @@ Checkpoints are automatically created for these operations:
 
 - **Location**: Checkpoints are stored in `.checkpoints/` directory
 - **Format**: JSON files with structured metadata and progress tracking
-- **Backups**: Automatic backup files created during updates (`.backup` extension)
+- **Backups**: Automatic backup files created during updates (`.backup` extension). If a checkpoint can't be read, its backup is used. A damaged checkpoint never replaces its backup
+- **No checkpoint, no changes**: A run makes no changes before its first checkpoint is saved. It stops as soon as a later save fails, for example when the disk is full
+- **Exports**: A resumed export first removes rows that were written after the last save, so no user is in the CSV file twice. If you edited the file in the meantime, nothing is removed and a warning is shown
+- **Changed checkpoints**: A resume stops if another run changed the checkpoint while you were answering its questions
+- **Older versions**: A checkpoint saved by this version can't be resumed with an older one. Checkpoints from older versions can still be resumed
 - **Cleanup**: Automatic cleanup of backup files when checkpoints are deleted
 - **Size**: Checkpoint files are typically small (1-10KB) but scale with dataset size
 
@@ -510,7 +538,7 @@ Checkpoints are automatically created for these operations:
 #### Production Safety with Checkpoints
 
 - Checkpoints preserve environment information to prevent cross-environment resume
-- Production checkpoints require the same safety confirmations when resumed
+- Production checkpoints require the same safety confirmations when resumed. An export asks again only if `--input-file` gives it other users
 - Failed production operations can be safely resumed after fixing underlying issues
 
 #### Error Recovery
@@ -518,6 +546,7 @@ Checkpoints are automatically created for these operations:
 - Failed operations create checkpoints with error details for debugging
 - Resume operations can handle partial failures and continue processing
 - Graceful handling of network issues and API errors
+- An access token that Auth0 refuses is renewed, as often as needed. If Auth0 refuses the new one too, the run stops and can be resumed
 
 #### Performance Optimization
 
@@ -549,7 +578,11 @@ deletepy cleanup-csv ids.csv prod --output-type=username
 
 - **Output type control** - Specify identifier type: `user_id`, `email`, or `username`
 - **Smart column detection** - Automatically finds the best column
-- **Auth0 API integration** - Resolves encoded usernames when environment is specified
+- **Plain lists** - A file without a header is read as a list of users. The first line is only skipped if it has a known column name, such as `user_id` or `email`, and no user ID or email. If lines have several values, the first column with user IDs or emails is used for the whole file
+- **Auth0 API integration** - Resolves emails and encoded usernames when environment is specified
+- **Nothing is guessed with an environment** - A value that matches no user or several users, or whose lookup fails, is kept as it is and listed. The command then exits with code 1. If Auth0 refuses the access token midway, the values converted so far are still written
+- **Encoded usernames without an environment** - `jane_at_example.com` and `jane__example.com` become `jane@example.com`. This is a guess, because the address can belong to someone else, so the changed values are listed for you to check
+- **Empty cells** - If the chosen column is empty, the row's `user_id` is looked up instead. A row without either is listed by its line number, and the command exits with code 1
 - **Rate limiting** - Proper API call throttling to prevent 429 errors
 
 ### Input File Formats
@@ -597,9 +630,13 @@ DeletePy provides sophisticated social identity management:
 - **Multi-Identity Users**: Only the matching social identity is unlinked, preserving the user account
 - **Detached Identity Cleanup**: After unlinking, if a user has no remaining identities, the user is automatically deleted
 - **Detached Social User Deletion**: Separate user accounts that have the unlinked social ID as their primary identity are automatically deleted
+- **Provider Filter**: Providers hand out IDs independently, so the same number can belong to different people at Facebook and GitHub. Use `--provider facebook` to match only one provider. Without it, the run warns when an ID matches accounts at several providers.
+- **Database Accounts**: An ID that only matches a database account is never deleted or unlinked
 - **Protected Users**: Multi-identity users whose main identity is a database (username and password) account are skipped, and their social identity stays linked. This works whatever the database connection is named. The run lists these users as a warning.
 - **Renamed Connections**: Unlinking uses the identity's provider (e.g. `google-oauth2`), so social connections with custom names work too
 - **Production Safety**: After the lookups, the run shows how many users will be deleted and unlinked, and you type `unlink` to go ahead
+- **Checked Again Before a Delete**: Each user is fetched right before the delete. A user who has linked another identity since the search is kept and listed as a failure
+- **Failed Changes**: Users that could not be deleted or unlinked are listed at the end and in `deletepy checkpoint details`. Run the command again with their social IDs to retry
 
 Example workflow:
 
@@ -612,11 +649,27 @@ Example workflow:
 
 ### Domain Checking (`check-domains`)
 
-1. Fetches email addresses for each user in the input file
-2. Checks each domain against blocklist APIs
-3. Categorizes results: BLOCKED, ALLOWED, UNRESOLVABLE, INVALID, ERROR
-4. Provides summary with counts for each category
+```bash
+# Which users have an email at one of these domains?
+deletepy check-domains users.txt dev --blocked mailinator.com --blocked example.org
+
+# Which users have an email outside our own domain?
+deletepy check-domains users.txt prod --allowed example.com
+```
+
+1. Fetches the email address of each user ID in the input file. Email addresses in the file are used as they are
+2. Compares each domain with the `--allowed` and `--blocked` lists. At least one of them is required
+3. Prints the counts and lists every blocked email
+4. Lists the users that could not be looked up, and then exits with code 1
 5. Changes no users. To act on blocked domains, run `users block` or `users revoke-grants-only` on those users
+
+### Password Rotation (`users rotate-password`)
+
+1. Sets a new random password for each user in the input file
+2. Doesn't show or save the new passwords, so users must reset their password to log in again
+3. Skips and lists users without a database account, such as social logins. They have no password
+4. Doesn't revoke sessions or grants. To do that too, use `users revoke-grants-only --rotate-password`, or `users block --rotate-password`
+5. Writes users whose password could not be changed to a retry file and exits with code 1
 
 ### Data Export (`export-last-login`)
 
@@ -624,7 +677,7 @@ Example workflow:
 2. Resolves emails to Auth0 user IDs with comprehensive error handling
 3. Fetches user details including last_login timestamps
 4. Exports to timestamped CSV with columns: email, user_id, last_login, created_at, updated_at, status
-5. Handles edge cases: NOT_FOUND, MULTIPLE_USERS, ERROR_FETCHING_DETAILS
+5. Writes at least one row for every valid input line. Repeated lines count once, and invalid emails are skipped with a message. The status is `Found`, `Not Found` or `Error (see logs)`, and an email with several accounts gets a row for each
 6. Automatic batch size optimization based on dataset size
 
 ### Email Fetching (`fetch-emails`)
@@ -632,7 +685,7 @@ Example workflow:
 1. Processes Auth0 user IDs from input file in configurable batches
 2. Fetches email addresses for each user ID with comprehensive error handling
 3. Exports to timestamped CSV with columns: user_id, email, status
-4. Handles edge cases: NOT_FOUND, ERROR_FETCHING
+4. The status is `Found`, `Not Found` or `Error (see logs)`
 5. Automatic batch size optimization based on dataset size
 6. Supports checkpoint recovery for interrupted operations
 
@@ -651,6 +704,9 @@ deletepy users delete users.txt prod --dry-run
 
 # Preview revoking grants
 deletepy users revoke-grants-only users.txt dev --dry-run
+
+# Preview rotating passwords
+deletepy users rotate-password users.txt dev --dry-run
 ```
 
 **Preview Information Includes:**
@@ -659,13 +715,15 @@ deletepy users revoke-grants-only users.txt dev --dry-run
 - **Success Rate**: Percentage of successful operations
 - **User Categorization**:
   - ✅ Valid users that would be processed
-  - ⚠️ Users already in target state (e.g., already blocked)
+  - ⚠️ Users that are already blocked. A block run processes them again: it revokes their sessions and grants
+  - ⚠️ Users without a password, for `rotate-password`
   - ❌ Invalid user IDs or malformed identifiers
   - ❌ Users not found (emails that don't exist in Auth0)
   - ⚠️ Emails with multiple users (requires manual resolution)
   - ❌ API errors or network issues
 - **Detailed User Information**: Connection type, current blocked status, last login
 - **Interactive Confirmation**: Choose whether to proceed after preview
+- **Incomplete Previews**: If a lookup fails, the preview says how many users are missing from it, and exits with code 1 unless you go on to the real run
 
 #### Social Unlink Preview (`--dry-run`)
 
@@ -703,7 +761,7 @@ Delete 120 users
 Type 'delete' to continue, or press Enter to cancel:
 ```
 
-- **Changes need a typed word**: `block`, `delete`, `revoke` (for `revoke-grants-only`) or `unlink`. Any other answer cancels, so a quick `y` or `yes` can't approve a production change. The same prompt appears after a `--dry-run` preview and when you resume a production checkpoint.
+- **Changes need a typed word**: `block`, `delete`, `revoke` (for `revoke-grants-only`), `rotate` (for `rotate-password`) or `unlink`. Any other answer cancels, so a quick `y` or `yes` can't approve a production change. The same prompt appears after a `--dry-run` preview and when you resume a production checkpoint.
 - **Exports ask y/N**: `export-last-login` and `fetch-emails` don't change users, so in production they show the summary and ask a yes/no question.
 - **One prompt per run**: `unlink-social-ids` asks once, after the lookups, with the exact number of deletions and unlinks.
 - **Safe to back out**: Ctrl-C, Ctrl-D or a closed input at any prompt cancels cleanly. Unclear answers to y/N questions are asked again.
@@ -717,7 +775,7 @@ The tool requires appropriate Auth0 Management API scopes:
 - `read:users` - for user lookups and identity management
 - `read:sessions` - for listing a user's sessions before revoking them
 - `delete:users` - for user deletion
-- `update:users` - for user blocking
+- `update:users` - for user blocking and password rotation
 - `delete:sessions` - for session revocation (Enterprise plan)
 - `delete:grants` - for application grant revocation
 
@@ -808,7 +866,9 @@ make update-pre-commit
 - Grant revocation now handles refresh token invalidation automatically
 - **Partial blocks are reported**: if `users block` blocks a user but can't revoke a session or the grants, the summary lists the user under "Blocked, but revocation incomplete". These users are added to the retry file. Re-running block on them is safe and retries the revocation.
 - `revoke-grants-only` lists a user as failed if any session or the grants could not be revoked.
-- Password rotation failures are logged, but they don't count as failures.
+- **Lock out first**: a block, and a password change with `--rotate-password`, happens before sessions and grants are revoked. Otherwise a user could log in again in between and keep the new session.
+- **Failed password rotations are reported**: with `--rotate-password`, a user whose password could not be changed is listed, added to the retry file, and makes the run exit with code 1.
+- **Unclear answers count as failures**: if Auth0's response has no session list, or doesn't say which identities a user has, the user is reported as failed.
 
 ## Migration from Legacy CLI
 
