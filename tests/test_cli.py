@@ -1103,7 +1103,11 @@ class TestUnifiedPrompts:
     def test_social_dry_run_asks_one_question(
         self, mock_preview, mock_run, env, mentions_typed
     ):
-        mock_preview.return_value = {"users_to_delete": 1, "identities_to_unlink": 2}
+        mock_preview.return_value = {
+            "users_to_delete": 1,
+            "identities_to_unlink": 2,
+            "failed_ids_list": [],
+        }
         mock_run.return_value = None
         with patch(
             "src.deletepy.cli.commands.confirm_action", return_value=True
@@ -1125,7 +1129,11 @@ class TestUnifiedPrompts:
         self, mock_preview, _mock_confirm, _mock_run
     ):
         """After the user says yes, a failure must fail the command."""
-        mock_preview.return_value = {"users_to_delete": 1, "identities_to_unlink": 0}
+        mock_preview.return_value = {
+            "users_to_delete": 1,
+            "identities_to_unlink": 0,
+            "failed_ids_list": [],
+        }
 
         with pytest.raises(RuntimeError, match="API down"):
             OperationHandler()._handle_social_dry_run_preview(["1"], MagicMock(), "dev")

@@ -105,6 +105,114 @@ class TestUserOperations:
         assert "Total users skipped: 1" in result.stdout
         assert "not-a-user-id" in result.stdout
 
+    def test_account_the_tool_cannot_handle_is_a_failure(self, cli):
+        """The email is fine and the user exists, but nothing was done."""
+        cli.auth0 = FakeAuth0(make_user("oidc|conn|ab/cd", email="x@example.com"))
+        cli.write("u.txt", "x@example.com")
+
+        result = cli.run("users", "block", "u.txt")
+
+        assert result.exit_code == 1
+        assert "oidc|conn|ab/cd" in result.stdout
+        assert _retry_lines(cli) == ["x@example.com"]
+
+    def test_skipped_lines_are_listed_in_the_details(self, cli):
+        cli.auth0 = FakeAuth0(
+            make_user("auth0|1", email="two@example.com"),
+            make_user("auth0|2", email="two@example.com"),
+        )
+        cli.write("u.txt", "two@example.com", "not-a-user-id", "gone@example.com")
+        cli.run("users", "block", "u.txt")
+
+        details = cli.run("checkpoint", "details", _saved(cli)["checkpoint_id"])
+
+        assert "two@example.com: auth0|1, auth0|2" in details.output
+        assert "not-a-user-id" in details.output
+        assert "gone@example.com" in details.output
+
+    def test_unusual_id_in_the_summary_does_not_stop_a_finished_run(self, cli):
+        cli.auth0 = FakeAuth0(
+            make_user("ad|My Conn|john doe", email="j@example.com"),
+            make_user("auth0|2", email="j@example.com"),
+            make_user("auth0|3"),
+        )
+        cli.write("u.txt", "j@example.com", "auth0|3")
+
+        result = cli.run("users", "block", "u.txt")
+
+        assert result.exit_code == 0, result.output
+        assert "ad|My Conn|john doe" in result.stdout
+        assert _saved(cli)["status"] == "completed"
+
+    def test_failed_otp_flag_is_in_the_retry_file(self, cli):
+        cli.auth0 = FakeAuth0(make_user("auth0|1"))
+        cli.write("u.txt", "auth0|1")
+        cli.auth0.intercept = lambda method, *_: (
+            500
+            if method == "PATCH" and "app_metadata" in cli.auth0.bodies[-1][1]
+            else None
+        )
+
+        result = cli.run("users", "block", "u.txt", "--force-otp")
+
+        assert result.exit_code == 1
+        assert _retry_lines(cli) == ["auth0|1"]
+
+    @pytest.mark.parametrize(
+        "body", [None, {}, {"sessions": None}, {"sessions": [{"user_id": "auth0|1"}]}]
+    )
+    def test_unreadable_sessions_are_not_reported_as_revoked(self, cli, body):
+        cli.auth0 = FakeAuth0(make_user("auth0|1"))
+        cli.write("u.txt", "auth0|1")
+        cli.auth0.intercept = lambda method, path, _: (
+            FakeResponse(200, body) if path.endswith("/sessions") else None
+        )
+
+        result = cli.run("users", "block", "u.txt")
+
+        assert result.exit_code == 1
+        assert _saved(cli)["results"]["revocation_incomplete"] == ["auth0|1"]
+
+    @pytest.mark.parametrize(
+        "identities", [None, [{"provider": "auth0", "user_id": "1"}]]
+    )
+    def test_unreadable_identities_do_not_mean_no_password(self, cli, identities):
+        cli.auth0 = FakeAuth0(make_user("auth0|1", identities=identities))
+        cli.write("u.txt", "auth0|1")
+
+        result = cli.run("users", "rotate-password", "u.txt")
+
+        assert result.exit_code == 1
+        assert _saved(cli)["results"]["users_without_database"] == []
+        assert _retry_lines(cli) == ["auth0|1"]
+
+    def test_resumed_block_rotates_every_password(self, cli):
+        users = [f"auth0|{n}" for n in range(3)]
+        cli.auth0 = FakeAuth0(*(make_user(user_id) for user_id in users))
+        cli.write("u.txt", *users)
+        cli.auth0.intercept = lambda method, path, _: (
+            401 if path.startswith("/api/v2/users/auth0|1") else None
+        )
+        assert cli.run("users", "block", "u.txt", "--rotate-password").exit_code == 1
+
+        cli.auth0.intercept = lambda *_: None
+        result = cli.run("checkpoint", "resume", _saved(cli)["checkpoint_id"])
+
+        assert result.exit_code == 0, result.output
+        assert all("password" in user for user in cli.auth0.users.values())
+
+    def test_failure_after_a_resume_gives_a_non_zero_exit_code(self, cli):
+        cli.auth0 = FakeAuth0(make_user("auth0|1"))
+        cli.write("u.txt", "auth0|1")
+        cli.auth0.intercept = lambda *_: 401
+        cli.run("users", "delete", "u.txt")
+
+        cli.auth0.intercept = lambda method, *_: 500 if method == "DELETE" else None
+        result = cli.run("checkpoint", "resume", _saved(cli)["checkpoint_id"])
+
+        assert result.exit_code == 1
+        assert _retry_lines(cli) == ["auth0|1"]
+
 
 class TestLockOutBeforeRevoke:
     """A session opened during the run must not survive it."""
@@ -213,6 +321,81 @@ class TestCheckUnblocked:
 
         assert result.exit_code == 0, result.output
         assert "auth0|0" in result.stdout.split()
+
+    def test_checkpoint_from_an_older_version_is_checked_from_the_start(self, cli):
+        """Older versions did not save which users they had found unblocked."""
+        cli.auth0 = FakeAuth0(make_user("auth0|1"), make_user("auth0|2", blocked=True))
+        cli.write("u.txt", "auth0|1", "auth0|2")
+
+        def stop(*_):
+            raise KeyboardInterrupt
+
+        cli.auth0.intercept = stop
+        cli.run("check-unblocked", "u.txt")
+        [file] = (cli.path / ".checkpoints").glob("*.json")
+        old = _saved(cli)
+        old["processed_items"], old["remaining_items"] = ["auth0|1"], ["auth0|2"]
+        old["progress"]["current_item"] = old["results"]["processed_count"] = 1
+        del old["results"]["unblocked_users"]
+        file.write_text(json.dumps(old))
+
+        cli.auth0.intercept = lambda *_: None
+        result = cli.run("checkpoint", "resume", old["checkpoint_id"])
+
+        assert "All users are blocked" not in result.stdout
+        assert "auth0|1" in result.stdout
+        assert _saved(cli)["results"]["processed_count"] == 2
+
+
+class TestDryRun:
+    @pytest.mark.parametrize(
+        ("command", "line"),
+        [
+            (["users", "delete"], "auth0|1"),
+            (["users", "block"], "a@example.com"),
+            (["unlink-social-ids"], "1"),
+        ],
+    )
+    def test_preview_without_answers_from_auth0_fails(self, cli, command, line):
+        cli.write("u.txt", line)
+        cli.auth0.intercept = lambda *_: 500
+
+        result = cli.run(*command, "u.txt", "--dry-run")
+
+        assert result.exit_code == 1
+        assert "1 of 1" in result.output
+        assert "Nothing to run" not in result.output
+
+    @pytest.mark.parametrize(
+        ("command", "bad", "good"),
+        [
+            (["users", "delete"], "auth0|1", "auth0|2"),
+            (["unlink-social-ids"], "1", "2"),
+        ],
+    )
+    def test_partly_failed_preview_is_not_a_success(self, cli, command, bad, good):
+        cli.auth0 = FakeAuth0(make_user("auth0|2"), make_user("facebook|2"))
+        cli.write("u.txt", bad, good)
+        cli.auth0.intercept = lambda method, path, params: (
+            500
+            if path.endswith(bad) or params.get("q") == f'identities.user_id:"{bad}"'
+            else None
+        )
+
+        result = cli.run(*command, "u.txt", "--dry-run", answer="n\n")
+
+        assert result.exit_code == 1
+        assert "1 of 2" in result.output
+        assert "completed successfully" not in result.output
+
+    def test_complete_preview_exits_with_0(self, cli):
+        cli.auth0 = FakeAuth0(make_user("auth0|1"))
+        cli.write("u.txt", "auth0|1")
+
+        result = cli.run("users", "delete", "u.txt", "--dry-run", answer="n\n")
+
+        assert result.exit_code == 0, result.output
+        assert "auth0|1" in cli.auth0.users
 
 
 class TestExports:
@@ -353,8 +536,160 @@ class TestSocialUnlink:
 
         cli.run("checkpoint", "resume", _saved(cli)["checkpoint_id"])
 
-        assert not cli.auth0.called("DELETE", "/api/v2/users/facebook|1/")[1:]
+        assert "facebook|1" in cli.auth0.users
         assert "facebook|2" not in cli.auth0.users
+
+    def test_failed_check_on_resume_keeps_the_user_for_the_next_resume(self, cli):
+        cli.auth0 = FakeAuth0(make_user("facebook|1"), make_user("facebook|2"))
+        cli.write("s.txt", "1", "2")
+
+        def stop(method, *_):
+            if method == "DELETE":
+                raise KeyboardInterrupt
+
+        cli.auth0.intercept = stop
+        cli.run("unlink-social-ids", "s.txt")
+        checkpoint_id = _saved(cli)["checkpoint_id"]
+
+        cli.auth0.intercept = lambda method, path, _: (
+            500 if path == "/api/v2/users/facebook|1" else None
+        )
+        result = cli.run("checkpoint", "resume", checkpoint_id)
+        assert result.exit_code == 1
+        assert set(cli.auth0.users) == {"facebook|1"}
+        assert "facebook|1" in result.stdout
+        assert f"checkpoint resume {checkpoint_id}" in result.stdout
+
+        cli.auth0.intercept = lambda *_: None
+        result = cli.run("checkpoint", "resume", checkpoint_id)
+        assert result.exit_code == 0, result.output
+        assert cli.auth0.users == {}
+
+    def test_checkpoint_from_an_older_version_loses_no_users(self, cli):
+        """Older versions saved which IDs were searched, but not who was found."""
+        cli.auth0 = FakeAuth0(make_user("facebook|1"), make_user("facebook|2"))
+        cli.write("s.txt", "1", "2")
+
+        def stop(*_):
+            raise KeyboardInterrupt
+
+        cli.auth0.intercept = stop
+        cli.run("unlink-social-ids", "s.txt")
+        [file] = (cli.path / ".checkpoints").glob("*.json")
+        old = _saved(cli)
+        old["processed_items"], old["remaining_items"] = ["1"], ["2"]
+        for key in ("found_users", "failed_social_changes"):
+            old["results"].pop(key, None)
+        del old["changes_pending"]
+        file.write_text(json.dumps(old))
+
+        cli.auth0.intercept = lambda *_: None
+        cli.run("checkpoint", "resume", old["checkpoint_id"])
+
+        assert cli.auth0.users == {}
+
+    def test_user_who_links_an_account_during_the_run_is_not_deleted(self, cli):
+        """The search can be hours old when the delete comes."""
+        cli.auth0 = FakeAuth0(make_user("facebook|1"), make_user("facebook|2"))
+        cli.write("s.txt", "1", "2")
+
+        def link_during_the_first_delete(method, path, _):
+            if (method, path) == ("DELETE", "/api/v2/users/facebook|1"):
+                user = cli.auth0.users["facebook|2"]
+                user["identities"] += make_user("auth0|x")["identities"]
+
+        cli.auth0.intercept = link_during_the_first_delete
+
+        result = cli.run("unlink-social-ids", "s.txt")
+
+        assert set(cli.auth0.users) == {"facebook|2"}
+        assert result.exit_code == 1
+        assert "facebook|2" in _saved(cli)["results"]["failed_social_changes"][0]
+
+    def test_user_who_is_gone_before_the_delete_is_not_a_failure(self, cli):
+        cli.auth0 = FakeAuth0(make_user("facebook|1"), make_user("facebook|2"))
+        cli.write("s.txt", "1", "2")
+
+        def remove_during_the_first_delete(method, path, _):
+            if (method, path) == ("DELETE", "/api/v2/users/facebook|1"):
+                del cli.auth0.users["facebook|2"]
+
+        cli.auth0.intercept = remove_during_the_first_delete
+
+        result = cli.run("unlink-social-ids", "s.txt")
+
+        assert result.exit_code == 0, result.output
+
+    @pytest.mark.parametrize("failing", ["/api/v2/users/facebook|1", "/identities/"])
+    def test_failed_change_is_listed_after_the_run(self, cli, failing):
+        cli.auth0 = FakeAuth0(
+            make_user("facebook|1"), self._linked("google-oauth2|main", "77")
+        )
+        cli.write("s.txt", "1", "77")
+        cli.auth0.intercept = lambda method, path, _: (
+            500 if method == "DELETE" and failing in path else None
+        )
+        user_id = "google-oauth2|main" if "identities" in failing else "facebook|1"
+
+        result = cli.run("unlink-social-ids", "s.txt")
+        details = cli.run("checkpoint", "details", _saved(cli)["checkpoint_id"])
+
+        assert result.exit_code == 1
+        assert user_id in details.output
+        assert "Success Rate: 100.0%" not in details.output
+
+    def test_ids_without_a_user_are_listed_in_the_details(self, cli):
+        cli.write("s.txt", "404404")
+        cli.run("unlink-social-ids", "s.txt")
+
+        details = cli.run("checkpoint", "details", _saved(cli)["checkpoint_id"])
+
+        assert "404404" in details.output
+
+    @pytest.mark.parametrize("path", ["/api/v2/users/facebook|1", "/identities/"])
+    def test_refused_token_during_the_changes_can_be_resumed(self, cli, path):
+        cli.auth0 = FakeAuth0(
+            make_user("facebook|1"), self._linked("google-oauth2|main", "77")
+        )
+        cli.write("s.txt", "1", "77")
+        cli.auth0.intercept = lambda method, requested, _: (
+            401 if method == "DELETE" and path in requested else None
+        )
+        assert cli.run("unlink-social-ids", "s.txt").exit_code == 1
+        assert _saved(cli)["status"] == "failed"
+
+        cli.auth0.intercept = lambda *_: None
+        result = cli.run("checkpoint", "resume", _saved(cli)["checkpoint_id"])
+
+        assert result.exit_code == 0, result.output
+        assert set(cli.auth0.users) == {"google-oauth2|main"}
+        assert len(cli.auth0.users["google-oauth2|main"]["identities"]) == 1
+
+    def test_failed_delete_after_a_resume_gives_a_non_zero_exit_code(self, cli):
+        cli.auth0 = FakeAuth0(make_user("facebook|1"))
+        cli.write("s.txt", "1")
+
+        def stop(*_):
+            raise KeyboardInterrupt
+
+        cli.auth0.intercept = stop
+        cli.run("unlink-social-ids", "s.txt")
+        cli.auth0.intercept = lambda method, *_: 500 if method == "DELETE" else None
+
+        result = cli.run("checkpoint", "resume", _saved(cli)["checkpoint_id"])
+
+        assert result.exit_code == 1
+
+    def test_social_identity_is_preferred_over_a_database_one(self, cli):
+        user = self._linked("google-oauth2|main", "5", provider="auth0")
+        user["identities"] += make_user("facebook|5")["identities"]
+        cli.auth0 = FakeAuth0(user)
+        cli.write("s.txt", "5")
+
+        cli.run("unlink-social-ids", "s.txt")
+
+        left = cli.auth0.users["google-oauth2|main"]["identities"]
+        assert [i["provider"] for i in left] == ["google-oauth2", "auth0"]
 
     def test_stop_after_an_unlink_still_cleans_up_the_detached_account(self, cli):
         cli.auth0 = FakeAuth0(self._linked("google-oauth2|main", "77"))

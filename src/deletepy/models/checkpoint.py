@@ -60,8 +60,8 @@ class ProcessingResults:
     unblocked_users: list[str] = field(default_factory=list)
     # unlink-social-ids: users found by the search, kept until they are changed
     found_users: list[dict[str, Any]] = field(default_factory=list)
-    # unlink-social-ids: deletes and unlinks that did not succeed
-    failed_changes: int = 0
+    # unlink-social-ids: deletes and unlinks that did not succeed, one line each
+    failed_social_changes: list[str] = field(default_factory=list)
     errors: list[dict[str, Any]] = field(default_factory=list)
 
     @property
@@ -76,7 +76,7 @@ class ProcessingResults:
             or self.revocation_incomplete
             or self.force_otp_failed
             or self.rotation_failed_users
-            or self.failed_changes
+            or self.failed_social_changes
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -258,7 +258,31 @@ class Checkpoint:
             processed_items=data.get("processed_items", []),
             changes_pending=data.get("changes_pending", False),
             version=data.get("version", "1.0.0"),
-        )
+        )._start_over_if_results_are_missing(data.get("results", {}))
+
+    def _start_over_if_results_are_missing(
+        self, saved_results: dict[str, Any]
+    ) -> "Checkpoint":
+        """Check all users again if the file doesn't say who was unblocked.
+
+        An older version didn't save them. A resume would leave them out and
+        could say that all users are blocked.
+        """
+        if (
+            self.operation_type is OperationType.CHECK_UNBLOCKED
+            and self.status is not CheckpointStatus.COMPLETED
+            and "unblocked_users" not in saved_results
+        ):
+            self.start_over()
+        return self
+
+    def start_over(self) -> None:
+        """Forget the results and put every item back, so all are handled again."""
+        self.remaining_items = self.processed_items + self.remaining_items
+        self.processed_items = []
+        self.progress.current_item = 0
+        self.progress.current_batch = 0
+        self.results = ProcessingResults()
 
     def to_json(self) -> str:
         """Convert to JSON string."""

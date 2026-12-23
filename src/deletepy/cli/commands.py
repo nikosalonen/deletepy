@@ -1,9 +1,10 @@
 """Command handlers for CLI operations."""
 
+import shlex
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import cast
+from typing import NoReturn, cast
 
 import click
 
@@ -708,37 +709,41 @@ class OperationHandler:
             result = preview_user_operations(
                 user_ids, client, operation, show_details=True
             )
-
-            # The preview itself exercises neither modifier, so make the side
-            # effects explicit before the operator confirms.
-            if options.force_otp:
-                click.echo(
-                    f"\n{YELLOW}NOTE: --force-otp will additionally set "
-                    f"app_metadata.requiresAdditionalVerification=true on each "
-                    f"processed user (not shown in the preview above).{RESET}"
-                )
-            if options.rotate_password:
-                click.echo(
-                    f"\n{YELLOW}NOTE: --rotate-password will additionally rotate "
-                    f"each processed user's password (not shown in the preview "
-                    f"above).{RESET}"
-                )
+            self._print_modifier_notes(options)
         except Exception as e:
             click.echo(f"{RED}Error during dry-run preview: {e}{RESET}", err=True)
             sys.exit(1)
 
-        if result.success_count == 0:
-            click.echo(f"\n{YELLOW}No users would be processed. Nothing to run.{RESET}")
-            return
+        failed_count = len(result.errors)
+        nothing_to_do = result.success_count == 0
+        self._report_preview(failed_count, len(user_ids), nothing_to_do)
 
-        click.echo(f"\n{GREEN}Preview completed successfully!{RESET}")
         # The real run processes every input line, including ones the preview
         # could not resolve, so the prompt discloses the full count.
-        if not self._confirm_after_preview(client, operation, len(user_ids), options):
+        if nothing_to_do or not self._confirm_after_preview(
+            client, operation, len(user_ids), options
+        ):
+            if failed_count:
+                sys.exit(1)
             return
 
         click.echo(f"\n{CYAN}Proceeding with actual {operation} operation...{RESET}")
         self._execute_actual_operation(user_ids, client, operation, options)
+
+    def _print_modifier_notes(self, options: UserOperationOptions) -> None:
+        """Name the side effects that the preview itself doesn't show."""
+        if options.force_otp:
+            click.echo(
+                f"\n{YELLOW}NOTE: --force-otp will additionally set "
+                f"app_metadata.requiresAdditionalVerification=true on each "
+                f"processed user (not shown in the preview above).{RESET}"
+            )
+        if options.rotate_password:
+            click.echo(
+                f"\n{YELLOW}NOTE: --rotate-password will additionally rotate "
+                f"each processed user's password (not shown in the preview "
+                f"above).{RESET}"
+            )
 
     def _handle_social_dry_run_preview(
         self,
@@ -756,12 +761,10 @@ class OperationHandler:
             click.echo(f"{RED}Error during dry-run preview: {e}{RESET}", err=True)
             sys.exit(1)
 
+        failed_count = len(results["failed_ids_list"])
         affected = results["users_to_delete"] + results["identities_to_unlink"]
-        if affected == 0:
-            click.echo(f"\n{YELLOW}No users would be changed. Nothing to run.{RESET}")
-            return
+        self._report_preview(failed_count, len(social_ids), affected == 0)
 
-        click.echo(f"\n{GREEN}Preview completed successfully!{RESET}")
         question = f"Run the real unlink for {count_of(affected, 'user')} now?"
         if env != "dev":
             # The real run looks the users up again and asks for the typed
@@ -769,8 +772,32 @@ class OperationHandler:
             question += (
                 " The users are looked up again, then you type 'unlink' to confirm."
             )
-        if confirm_action(question):
-            self._run_social_unlink(social_ids, client, env, provider)
+        if affected == 0 or not confirm_action(question):
+            if failed_count:
+                sys.exit(1)
+            return
+        self._run_social_unlink(social_ids, client, env, provider)
+
+    def _report_preview(
+        self, failed_count: int, total_count: int, nothing_to_do: bool
+    ) -> None:
+        """Say how a dry run ended.
+
+        Args:
+            failed_count: Input lines that could not be looked up
+            total_count: All input lines
+            nothing_to_do: True if the real run would not change any user
+        """
+        if failed_count:
+            click.echo(
+                f"\n{RED}The preview is incomplete: {failed_count} of {total_count} "
+                f"could not be looked up.{RESET}",
+                err=True,
+            )
+        elif nothing_to_do:
+            click.echo(f"\n{YELLOW}No users would be changed. Nothing to run.{RESET}")
+        else:
+            click.echo(f"\n{GREEN}Preview completed successfully!{RESET}")
 
     def _run_social_unlink(
         self,
@@ -978,6 +1005,9 @@ class OperationHandler:
         Returns:
             bool: True if the user confirmed the change
         """
+        if checkpoint.operation_type == OperationType.SOCIAL_UNLINK:
+            self._refuse_new_file_for_unlink(checkpoint, input_file)
+
         items = list(dict.fromkeys(read_user_ids_generator(str(input_file))))
         if checkpoint.operation_type == OperationType.EXPORT_LAST_LOGIN:
             items = self._valid_export_lines(items)
@@ -1001,6 +1031,29 @@ class OperationHandler:
             -len(items) // progress.batch_size
         )
         return True
+
+    def _refuse_new_file_for_unlink(
+        self, checkpoint: Checkpoint, input_file: Path
+    ) -> NoReturn:
+        """Exit, because an unlink run can't switch to another file.
+
+        It has already saved the users it found for the old file. They would
+        still be deleted or unlinked, even if the new file leaves them out.
+        """
+        provider = (checkpoint.config.additional_params or {}).get("provider")
+        command = (
+            f"deletepy unlink-social-ids {shlex.quote(str(input_file))} "
+            f"{checkpoint.config.environment}"
+        )
+        if provider:
+            command += f" --provider {shlex.quote(provider)}"
+        click.echo(
+            f"{RED}An unlink run can't be resumed with another file, because users "
+            f"found for the old file would still be changed.{RESET}\n"
+            f"Start a new run instead:\n  {command}",
+            err=True,
+        )
+        sys.exit(1)
 
     def _resume_is_allowed(self, checkpoint: Checkpoint) -> bool:
         """Check the checkpoint's environment and ask for the prod confirmation.

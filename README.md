@@ -325,10 +325,12 @@ deletepy users block users.txt dev --dry-run
 | Code | Meaning |
 |------|---------|
 | `0` | Every user was handled, or you declined a prompt |
-| `1` | At least one user failed, the run stopped early, or the command could not run |
+| `1` | At least one user failed or could not be looked up, the run stopped early, or the command could not run. A dry run follows the same rule |
 | `2` | The command line was not valid |
 
-Lines that are skipped don't change the exit code. These are users that don't exist, malformed IDs and emails with several accounts. The summary lists them.
+Lines that are skipped don't change the exit code. These are emails without an account, malformed IDs and emails with several accounts. The summary lists them.
+
+A user ID that doesn't exist counts as a failure in `users delete`, `users block` and `users rotate-password`. So does an email whose account has an ID that DeletePy can't handle.
 
 ## Checkpoint System
 
@@ -392,7 +394,7 @@ deletepy checkpoint resume checkpoint_20241217_142830_export_last_login_dev
 deletepy checkpoint resume checkpoint_id --input-file new_users.txt
 ```
 
-`--input-file` drops the items that are still waiting in the checkpoint and processes the new file's lines instead. It shows both counts and asks before it does so.
+`--input-file` drops the items that are still waiting in the checkpoint and processes the new file's lines instead. It shows both counts and asks before it does so. It is refused for `unlink-social-ids`, because the users already found for the old file would still be changed. Start a new run with the new file instead.
 
 **Resume Examples:**
 
@@ -524,7 +526,7 @@ Checkpoints are automatically created for these operations:
 - **Location**: Checkpoints are stored in `.checkpoints/` directory
 - **Format**: JSON files with structured metadata and progress tracking
 - **Backups**: Automatic backup files created during updates (`.backup` extension). If a checkpoint can't be read, its backup is used
-- **No checkpoint, no changes**: A run stops if its checkpoint can't be saved, for example when the disk is full
+- **No checkpoint, no changes**: A run makes no changes before its first checkpoint is saved. It stops as soon as a later save fails, for example when the disk is full
 - **Cleanup**: Automatic cleanup of backup files when checkpoints are deleted
 - **Size**: Checkpoint files are typically small (1-10KB) but scale with dataset size
 
@@ -541,7 +543,7 @@ Checkpoints are automatically created for these operations:
 - Failed operations create checkpoints with error details for debugging
 - Resume operations can handle partial failures and continue processing
 - Graceful handling of network issues and API errors
-- An expired access token is renewed once. If Auth0 refuses the new one too, the run stops and can be resumed
+- An access token that Auth0 refuses is renewed, as often as needed. If Auth0 refuses the new one too, the run stops and can be resumed
 
 #### Performance Optimization
 
@@ -573,9 +575,11 @@ deletepy cleanup-csv ids.csv prod --output-type=username
 
 - **Output type control** - Specify identifier type: `user_id`, `email`, or `username`
 - **Smart column detection** - Automatically finds the best column
-- **Plain lists** - A file with one column is read as a list of users. Its first line is only skipped if it is a known column name, such as `user_id` or `email`
+- **Plain lists** - A file without a header is read as a list of users. The first line is only skipped if it has a known column name, such as `user_id` or `email`, and no user ID or email. If a line has several values, its user ID or email is used
 - **Auth0 API integration** - Resolves emails and encoded usernames when environment is specified
-- **Nothing is guessed** - A value that matches no user or several users is kept as it is and listed, and the command exits with code 1
+- **Nothing is guessed with an environment** - A value that matches no user or several users, or whose lookup fails, is kept as it is and listed. The command then exits with code 1
+- **Encoded usernames without an environment** - `jane_at_example.com` and `jane__example.com` become `jane@example.com`. This is a guess, because the address can belong to someone else, so the changed values are listed for you to check
+- **Empty cells** - If the chosen column is empty, the row's `user_id` is looked up instead. A row without either is listed by its line number, and the command exits with code 1
 - **Rate limiting** - Proper API call throttling to prevent 429 errors
 
 ### Input File Formats
@@ -628,6 +632,8 @@ DeletePy provides sophisticated social identity management:
 - **Protected Users**: Multi-identity users whose main identity is a database (username and password) account are skipped, and their social identity stays linked. This works whatever the database connection is named. The run lists these users as a warning.
 - **Renamed Connections**: Unlinking uses the identity's provider (e.g. `google-oauth2`), so social connections with custom names work too
 - **Production Safety**: After the lookups, the run shows how many users will be deleted and unlinked, and you type `unlink` to go ahead
+- **Checked Again Before a Delete**: Each user is fetched right before the delete. A user who has linked another identity since the search is kept and listed as a failure
+- **Failed Changes**: Users that could not be deleted or unlinked are listed at the end and in `deletepy checkpoint details`. Run the command again with their social IDs to retry
 
 Example workflow:
 
@@ -668,7 +674,7 @@ deletepy check-domains users.txt prod --allowed example.com
 2. Resolves emails to Auth0 user IDs with comprehensive error handling
 3. Fetches user details including last_login timestamps
 4. Exports to timestamped CSV with columns: email, user_id, last_login, created_at, updated_at, status
-5. Writes at least one row for every input line. The status is `Found`, `Not Found` or `Error (see logs)`, and an email with several accounts gets a row for each
+5. Writes at least one row for every valid input line. Repeated lines count once, and invalid emails are skipped with a message. The status is `Found`, `Not Found` or `Error (see logs)`, and an email with several accounts gets a row for each
 6. Automatic batch size optimization based on dataset size
 
 ### Email Fetching (`fetch-emails`)
@@ -714,6 +720,7 @@ deletepy users rotate-password users.txt dev --dry-run
   - ❌ API errors or network issues
 - **Detailed User Information**: Connection type, current blocked status, last login
 - **Interactive Confirmation**: Choose whether to proceed after preview
+- **Incomplete Previews**: If a lookup fails, the preview says how many users are missing from it, and exits with code 1 unless you go on to the real run
 
 #### Social Unlink Preview (`--dry-run`)
 
@@ -858,6 +865,7 @@ make update-pre-commit
 - `revoke-grants-only` lists a user as failed if any session or the grants could not be revoked.
 - **Lock out first**: a block, and a password change with `--rotate-password`, happens before sessions and grants are revoked. Otherwise a user could log in again in between and keep the new session.
 - **Failed password rotations are reported**: with `--rotate-password`, a user whose password could not be changed is listed, added to the retry file, and makes the run exit with code 1.
+- **Unclear answers count as failures**: if Auth0's response has no session list, or doesn't say which identities a user has, the user is reported as failed.
 
 ## Migration from Legacy CLI
 

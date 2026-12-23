@@ -63,7 +63,8 @@ def get_user_database_connection(user_id: str, client: Auth0Client) -> str | Non
         database account and so no password
 
     Raises:
-        UserLookupError: If the user could not be looked up or does not exist
+        UserLookupError: If the user could not be looked up or does not exist,
+            or if the response doesn't say which connection the user has
     """
     from .url_utils import secure_url_encode
 
@@ -76,14 +77,19 @@ def get_user_database_connection(user_id: str, client: Auth0Client) -> str | Non
             result.error_message or "Auth0 returned no user data",
         )
 
-    identities = result.data.get("identities", [])
+    identities = result.data.get("identities")
+    if not isinstance(identities, list):
+        raise UserLookupError(f"Auth0 returned no identities list for {user_id}")
 
     # Look for auth0 (database) connection
     for identity in identities:
         if identity.get("provider") == "auth0":
             connection = identity.get("connection")
-            if connection:
-                return str(connection)
+            if not connection:
+                raise UserLookupError(
+                    f"Auth0 did not name the database connection of {user_id}"
+                )
+            return str(connection)
 
     # No database connection found
     print_warning(

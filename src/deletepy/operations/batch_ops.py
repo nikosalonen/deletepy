@@ -404,7 +404,7 @@ def _handle_auto_delete_operations(
     client: Auth0Client,
     env: str = "dev",
     auto_delete: bool = True,
-) -> int | None:
+) -> list[str] | None:
     """Handle automatic deletion and unlinking operations.
 
     Args:
@@ -415,8 +415,8 @@ def _handle_auto_delete_operations(
         auto_delete: Whether to perform automatic operations
 
     Returns:
-        int | None: Number of deletes, unlinks and cleanups that failed, or
-        None if the user declined the production prompt
+        list[str] | None: One line for each delete, unlink or cleanup that
+        failed, or None if the user declined the production prompt
     """
     total_operations = len(users_to_delete) + len(identities_to_unlink)
 
@@ -424,7 +424,7 @@ def _handle_auto_delete_operations(
         # Not a success message: protected users may still have the social
         # identity linked.
         user_output("\nNo users to delete or unlink.")
-        return 0
+        return []
 
     if auto_delete:
         if env != "dev" and not _confirm_unlink_in_production(
@@ -438,19 +438,12 @@ def _handle_auto_delete_operations(
         _print_operations_summary(
             deletion_results, unlinking_results, users_to_delete, identities_to_unlink
         )
-        return deletion_results.get("failed_deletions", 0) + sum(
-            unlinking_results.get(key, 0)
-            for key in (
-                "failed_unlinks",
-                "orphaned_users_failed",
-                "orphaned_users_lookup_failed",
-            )
-        )
+        return [*deletion_results["failures"], *unlinking_results["failures"]]
 
     _print_disabled_operations_notice(
         total_operations, users_to_delete, identities_to_unlink
     )
-    return 0
+    return []
 
 
 def _confirm_unlink_in_production(
@@ -490,7 +483,7 @@ def _confirm_unlink_in_production(
 
 def _handle_user_deletions(
     users_to_delete: list[dict[str, Any]], client: Auth0Client
-) -> dict[str, int]:
+) -> dict[str, Any]:
     """Handle deletion of users marked for deletion.
 
     Args:
@@ -498,13 +491,18 @@ def _handle_user_deletions(
         client: Auth0 API client
 
     Returns:
-        dict: Results with deleted_count and failed_deletions
+        dict: Results with deleted_count, already_deleted, failed_deletions
+        and failures (one line for each user that was not deleted)
     """
-    deleted_count = 0
-    failed_deletions = 0
+    results: dict[str, Any] = {
+        "deleted_count": 0,
+        "already_deleted": 0,
+        "failed_deletions": 0,
+        "failures": [],
+    }
 
     if not users_to_delete:
-        return {"deleted_count": 0, "failed_deletions": 0}
+        return results
 
     print_info(
         f"\nDeleting {len(users_to_delete)} users...",
@@ -517,31 +515,53 @@ def _handle_user_deletions(
             if shutdown_requested():
                 break
 
-            if _delete_user_or_report(user["user_id"], client):
-                deleted_count += 1
-            else:
-                failed_deletions += 1
-
+            _delete_if_unchanged(user, client, results)
             advance()
-    return {"deleted_count": deleted_count, "failed_deletions": failed_deletions}
+    return results
 
 
-def _delete_user_or_report(user_id: str, client: Auth0Client) -> bool:
-    """Delete a user, turning a rejected user ID into a reported failure."""
+def _delete_if_unchanged(
+    user: dict[str, Any], client: Auth0Client, results: dict[str, Any]
+) -> None:
+    """Delete a user, unless they no longer qualify for it.
+
+    The search result can be hours old in a large run. A user who has linked
+    another identity since then must keep their account.
+
+    Args:
+        user: User record from the search
+        client: Auth0 API client
+        results: Results dictionary to update
+    """
+    user_id = user["user_id"]
     try:
-        return delete_user(user_id, client)
-    except ValueError as e:
-        print_error(
-            f"Cannot delete user {user_id}: {e}",
-            user_id=user_id,
-            operation="delete_users",
-        )
-        return False
+        current = get_user_details(user_id, client)
+        if current is None:
+            results["already_deleted"] += 1
+            return
+        current["social_id"] = user["social_id"]
+        current["social_provider"] = user["matching_provider"]
+        if _determine_user_category(current, auto_delete=True) != "delete":
+            problem = "not deleted, its identities no longer match the search result"
+        elif delete_user(user_id, client):
+            results["deleted_count"] += 1
+            return
+        else:
+            problem = "not deleted"
+    except (UserLookupError, ValueError) as e:
+        problem = f"not deleted ({e})"
+    _record_failure(results, "failed_deletions", f"{user_id}: {problem}")
+
+
+def _record_failure(results: dict[str, Any], counter: str, line: str) -> None:
+    """Count a failed change, and keep a line that says what is left to do."""
+    results[counter] += 1
+    results["failures"].append(line)
 
 
 def _handle_identity_unlinking(
     identities_to_unlink: list[dict[str, Any]], client: Auth0Client
-) -> dict[str, int]:
+) -> dict[str, Any]:
     """Handle unlinking of identities and cleanup of orphaned users.
 
     Detached users created by Auth0 when a secondary identity is unlinked are
@@ -555,14 +575,15 @@ def _handle_identity_unlinking(
         client: Auth0 API client
 
     Returns:
-        dict: Results with counts for various operations
+        dict: Counts, and failures (one line per change that did not succeed)
     """
-    results = {
+    results: dict[str, Any] = {
         "unlinked_count": 0,
         "failed_unlinks": 0,
         "orphaned_users_deleted": 0,
         "orphaned_users_failed": 0,
         "orphaned_users_lookup_failed": 0,
+        "failures": [],
     }
 
     if not identities_to_unlink:
@@ -593,7 +614,7 @@ def _handle_identity_unlinking(
 def _process_single_identity_unlink(
     user: dict[str, Any],
     client: Auth0Client,
-    results: dict[str, int],
+    results: dict[str, Any],
     detached_targets: list[tuple[str, str]],
 ) -> None:
     """Process unlinking of a single identity.
@@ -611,6 +632,7 @@ def _process_single_identity_unlink(
     """
     provider = user["matching_provider"]
     social_id = user["social_id"]
+    failure = f"{user['user_id']}: {provider} identity {social_id} not unlinked"
     try:
         success = unlink_user_identity(user["user_id"], provider, social_id, client)
         if success:
@@ -624,7 +646,7 @@ def _process_single_identity_unlink(
             if f"{provider}|{social_id}" != user["user_id"]:
                 detached_targets.append((provider, social_id))
         else:
-            results["failed_unlinks"] += 1
+            _record_failure(results, "failed_unlinks", failure)
     except AuthenticationError:
         raise
     except Exception as e:
@@ -634,11 +656,11 @@ def _process_single_identity_unlink(
             social_id=user["social_id"],
             operation="unlink_identity",
         )
-        results["failed_unlinks"] += 1
+        _record_failure(results, "failed_unlinks", failure)
 
 
 def _delete_orphaned_user_if_empty(
-    user_id: str, client: Auth0Client, results: dict[str, int]
+    user_id: str, client: Auth0Client, results: dict[str, Any]
 ) -> None:
     """Delete the original user if no identities remain after unlinking.
 
@@ -655,14 +677,18 @@ def _delete_orphaned_user_if_empty(
         # Lookup itself failed — we cannot tell whether the user is now
         # orphaned. Surface this distinctly from a delete failure so the
         # operator knows cleanup is incomplete and may need a re-run.
-        results["orphaned_users_lookup_failed"] += 1
+        _record_failure(
+            results,
+            "orphaned_users_lookup_failed",
+            f"{user_id}: unlinked, but could not check if any identity is left",
+        )
         return
     if remaining_identities == 0:
         _delete_orphaned_user(user_id, client, results)
 
 
 def _delete_orphaned_user(
-    user_id: str, client: Auth0Client, results: dict[str, int]
+    user_id: str, client: Auth0Client, results: dict[str, Any]
 ) -> None:
     """Delete a user that has no remaining identities.
 
@@ -679,13 +705,17 @@ def _delete_orphaned_user(
     if delete_user(user_id, client):
         results["orphaned_users_deleted"] += 1
     else:
-        results["orphaned_users_failed"] += 1
+        _record_failure(
+            results,
+            "orphaned_users_failed",
+            f"{user_id}: has no identities left, but was not deleted",
+        )
 
 
 def _sweep_detached_social_users(
     detached_targets: list[tuple[str, str]],
     client: Auth0Client,
-    results: dict[str, int],
+    results: dict[str, Any],
 ) -> None:
     """Delete detached user accounts produced by identity unlinking.
 
@@ -733,7 +763,7 @@ def _lookup_and_delete_detached_user(
     provider: str,
     social_id: str,
     client: Auth0Client,
-    results: dict[str, int],
+    results: dict[str, Any],
 ) -> None:
     """Look up a detached user by constructed user_id and delete if present.
 
@@ -744,6 +774,7 @@ def _lookup_and_delete_detached_user(
         results: Results dictionary to update
     """
     user_id = f"{provider}|{social_id}"
+    unknown = f"{user_id}: could not check if this detached account still exists"
     try:
         encoded_id = secure_url_encode(user_id, "user ID")
     except ValueError as e:
@@ -753,7 +784,7 @@ def _lookup_and_delete_detached_user(
             user_id=user_id,
             operation="lookup_detached_user",
         )
-        results["orphaned_users_lookup_failed"] += 1
+        _record_failure(results, "orphaned_users_lookup_failed", unknown)
         return
     result = client.get_user(encoded_id)
 
@@ -761,16 +792,15 @@ def _lookup_and_delete_detached_user(
         if delete_user(user_id, client):
             results["orphaned_users_deleted"] += 1
         else:
-            results["orphaned_users_failed"] += 1
+            line = f"{user_id}: detached account not deleted"
+            _record_failure(results, "orphaned_users_failed", line)
         return
 
     if result.status_code == 404:
         return
 
-    # Non-404 lookup failure: bucketed separately from delete failures because
-    # the user's actual state is unknown (token expiry, exhausted 429 retries,
-    # 5xx, transport errors). Auth0Client retries 429/idempotent-5xx
-    # internally; reaching here means those retries were exhausted.
+    # Counted apart from delete failures, because the user's state is unknown.
+    # The client has already retried 429 and 5xx answers.
     error_detail = result.error_message or f"HTTP {result.status_code}"
     print_error(
         f"Error looking up detached user {user_id}: {error_detail}",
@@ -778,12 +808,12 @@ def _lookup_and_delete_detached_user(
         social_id=social_id,
         operation="lookup_detached_user",
     )
-    results["orphaned_users_lookup_failed"] += 1
+    _record_failure(results, "orphaned_users_lookup_failed", unknown)
 
 
 def _print_operations_summary(
-    deletion_results: dict[str, int],
-    unlinking_results: dict[str, int],
+    deletion_results: dict[str, Any],
+    unlinking_results: dict[str, Any],
     users_to_delete: list[dict[str, Any]],
     identities_to_unlink: list[dict[str, Any]],
 ) -> None:
@@ -800,6 +830,8 @@ def _print_operations_summary(
     if users_to_delete:
         user_output(f"Users deleted: {deletion_results['deleted_count']}")
         user_output(f"Failed deletions: {deletion_results['failed_deletions']}")
+        if deletion_results["already_deleted"]:
+            user_output(f"Already deleted: {deletion_results['already_deleted']}")
 
     if identities_to_unlink:
         user_output(f"Identities unlinked: {unlinking_results['unlinked_count']}")
@@ -815,6 +847,12 @@ def _print_operations_summary(
         ):
             if unlinking_results.get(key, 0) > 0:
                 user_output(f"{label}: {unlinking_results[key]}")
+
+    failures = deletion_results["failures"] + unlinking_results["failures"]
+    if failures:
+        user_output(f"\nFailed changes ({len(failures)}):", style="error")
+        for line in failures:
+            user_output(f"  {line}")
 
 
 def _print_disabled_operations_notice(
@@ -1193,6 +1231,8 @@ def _process_social_search_batch(
         batch_social_ids, client, provider
     )
     return {
+        "processed_count": len(batch_social_ids) - len(failed_ids),
+        "error_count": len(failed_ids),
         "found_users": [_user_to_save(user) for user in found_users],
         "not_found_users": not_found_ids,
         "failed_users": failed_ids,
@@ -1237,7 +1277,10 @@ def _process_social_search_with_checkpoints(
         Optional[str]: Checkpoint ID if operation was interrupted, None if completed
     """
     if not checkpoint.changes_pending:
-        _start_social_search(checkpoint)
+        # An older version saved which IDs were searched, but not the users it
+        # found, so those IDs are searched again. A new run has none.
+        checkpoint.start_over()
+        checkpoint.changes_pending = True
     results = checkpoint.results
     saved_count = len(results.found_users)
 
@@ -1255,39 +1298,71 @@ def _process_social_search_with_checkpoints(
         return stopped_id
 
     # Users found by an earlier session may have changed since then
-    found_users = (
-        _look_up_saved_users(results.found_users[:saved_count], client, results)
-        + results.found_users[saved_count:]
+    found_users, unchecked_users = _look_up_saved_users(
+        results.found_users[:saved_count], client
     )
-    failed_changes = _change_found_users(found_users, checkpoint, client, auto_delete)
-    if failed_changes is None:
+    found_users += results.found_users[saved_count:]
+    failures = _change_found_users(found_users, checkpoint, client, auto_delete)
+    return _finish_social_unlink(
+        failures, unchecked_users, checkpoint, checkpoint_manager
+    )
+
+
+def _finish_social_unlink(
+    failures: list[str] | None,
+    unchecked_users: list[dict[str, Any]],
+    checkpoint: Checkpoint,
+    checkpoint_manager: CheckpointManager,
+) -> str | None:
+    """Save the outcome of the changes.
+
+    Args:
+        failures: One line per failed change, or None if the user declined
+        unchecked_users: Saved users whose lookup failed, so nothing was changed
+        checkpoint: Checkpoint to update
+        checkpoint_manager: Checkpoint manager instance
+
+    Returns:
+        Optional[str]: Checkpoint ID if users are left for a resume, otherwise
+        None
+    """
+    if failures is None:
         checkpoint_manager.mark_checkpoint_cancelled(checkpoint)
         checkpoint_manager.save_checkpoint(checkpoint)
         return None
 
-    results.failed_changes += failed_changes
-    results.found_users = []
+    results = checkpoint.results
+    results.failed_social_changes += failures
+    results.error_count += len(failures)
+    # One ID can match several users, so there can be more failures than IDs
+    results.processed_count = max(0, results.processed_count - len(failures))
+    results.found_users = unchecked_users
+    if unchecked_users:
+        _keep_unchecked_users(unchecked_users, checkpoint, checkpoint_manager)
+        return checkpoint.checkpoint_id
+
     checkpoint.changes_pending = False
     _finalize_checkpoint_completion(checkpoint, checkpoint_manager, "Social search")
     return None
 
 
-def _start_social_search(checkpoint: Checkpoint) -> None:
-    """Mark that changes will follow the search, and search every ID.
-
-    A checkpoint from an older version has processed IDs but not the users
-    they matched, so those IDs are searched again.
-    """
-    checkpoint.remaining_items = checkpoint.processed_items + checkpoint.remaining_items
-    checkpoint.processed_items = []
-    checkpoint.progress.current_item = 0
-    checkpoint.results.processed_count = 0
-    checkpoint.changes_pending = True
+def _keep_unchecked_users(
+    unchecked_users: list[dict[str, Any]],
+    checkpoint: Checkpoint,
+    checkpoint_manager: CheckpointManager,
+) -> None:
+    """List the users left unchanged, and keep the run open for a resume."""
+    reason = "Users that could not be checked again, so they were not changed"
+    user_output(f"\n{reason} ({len(unchecked_users)}):", style="error")
+    for user in unchecked_users:
+        user_output(f"  {user['user_id']}")
+    checkpoint_manager.mark_checkpoint_failed(checkpoint, reason)
+    checkpoint_manager.save_checkpoint(checkpoint)
 
 
 def _look_up_saved_users(
-    saved_users: list[dict[str, Any]], client: Auth0Client, results: ProcessingResults
-) -> list[dict[str, Any]]:
+    saved_users: list[dict[str, Any]], client: Auth0Client
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Read the current state of users that an earlier session found.
 
     Users who are already deleted drop out. If a user's social identity is
@@ -1296,24 +1371,29 @@ def _look_up_saved_users(
     Args:
         saved_users: Users from the checkpoint
         client: Auth0 API client
-        results: Checkpoint results. Gets the IDs whose lookup failed.
 
     Returns:
-        List[Dict[str, Any]]: Users that still need a change
+        Tuple of (current_users, unchecked_users): users that still need a
+        change, and saved users whose lookup failed
     """
     current_users = []
+    unchecked_users = []
     with live_progress(len(saved_users), "Checking users again") as advance:
         for saved in saved_users:
             try:
                 user = _current_state_of(saved, client)
-            except (UserLookupError, ValueError) as e:
+            except UserLookupError as e:
                 print_error(str(e), user_id=saved["user_id"], operation="social_unlink")
-                results.failed_users.append(saved["social_id"])
+                unchecked_users.append(saved)
                 user = None
+            except ValueError:
+                # An ID the tool can't handle. Trying again won't help, so let
+                # the delete or unlink report it as failed.
+                user = saved
             if user is not None:
                 current_users.append(user)
             advance()
-    return current_users
+    return current_users, unchecked_users
 
 
 def _current_state_of(
@@ -1343,7 +1423,7 @@ def _change_found_users(
     checkpoint: Checkpoint,
     client: Auth0Client,
     auto_delete: bool,
-) -> int | None:
+) -> list[str] | None:
     """Show what was found, then delete and unlink.
 
     Args:
@@ -1353,7 +1433,8 @@ def _change_found_users(
         auto_delete: Whether to auto-delete users
 
     Returns:
-        int | None: Number of failed changes, or None if the user declined
+        list[str] | None: One line per failed change, or None if the user
+        declined
     """
     users_to_delete, identities_to_unlink, auth0_main_protected = categorize_users(
         found_users, auto_delete

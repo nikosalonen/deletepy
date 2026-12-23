@@ -15,6 +15,7 @@ from ..models.checkpoint import (
     Checkpoint,
     CheckpointStatus,
     OperationType,
+    ProcessingResults,
 )
 from ..utils.auth_utils import looks_like_email, validate_auth0_user_id
 from ..utils.checkpoint_manager import CheckpointManager
@@ -484,8 +485,8 @@ def revoke_user_sessions(user_id: str, client: Auth0Client) -> bool:
     """Fetch all Auth0 sessions for a user and revoke them one by one.
 
     Returns:
-        bool: True if no sessions were found or every session with an ID was
-        revoked, False if fetching the sessions or revoking any one failed
+        bool: True if no sessions were found or every session was revoked,
+        False if fetching the sessions or revoking any one failed
     """
     # Get list of sessions for the user
     sessions = _fetch_user_sessions(user_id, client)
@@ -514,7 +515,7 @@ def _fetch_user_sessions(
 
     Returns:
         Optional[List[Dict[str, Any]]]: All sessions across every page, or None
-        if a request failed
+        if a request failed or a response has no sessions list
     """
     encoded_id = secure_url_encode(user_id, "user ID")
     sessions: list[dict[str, Any]] = []
@@ -533,7 +534,16 @@ def _fetch_user_sessions(
             )
             return None
         data = result.data if isinstance(result.data, dict) else {}
-        sessions.extend(cast(list[dict[str, Any]], data.get("sessions", [])))
+        page = data.get("sessions")
+        if not isinstance(page, list):
+            # Not the same as an empty list: the user may have sessions
+            print_error(
+                f"Auth0 returned no sessions list for user {user_id}",
+                user_id=user_id,
+                operation="revoke_user_sessions",
+            )
+            return None
+        sessions.extend(cast(list[dict[str, Any]], page))
         cursor = data.get("next")
         if not cursor:
             return sessions
@@ -557,12 +567,18 @@ def _revoke_individual_sessions(
         client: Auth0 API client
 
     Returns:
-        bool: True if every session with an ID was revoked
+        bool: True if every session was revoked
     """
     all_revoked = True
     for session in sessions:
         session_id = session.get("id")
         if not session_id:
+            print_warning(
+                f"Cannot revoke a session of user {user_id}: Auth0 gave it no ID",
+                user_id=user_id,
+                operation="revoke_user_sessions",
+            )
+            all_revoked = False
             continue
 
         if not _revoke_single_session(session_id, user_id, client):
@@ -1042,13 +1058,7 @@ def _finalize_batch_processing(
     results = checkpoint.results
     # Report failures first: they are what the operator must act on, and the
     # summary below makes API calls that could raise and skip this report.
-    _report_failed_users(
-        results.failed_users,
-        operation,
-        checkpoint.checkpoint_id,
-        revocation_incomplete=results.revocation_incomplete,
-        rotation_failed_users=results.rotation_failed_users,
-    )
+    _report_failed_users(results, operation, checkpoint.checkpoint_id)
     _print_user_operation_summary(
         results.processed_count,
         results.skipped_count,
@@ -1075,53 +1085,51 @@ def _finalize_batch_processing(
 
 
 def _report_failed_users(
-    failed_users: list[str],
-    operation: str,
-    checkpoint_id: str,
-    revocation_incomplete: list[str] | None = None,
-    rotation_failed_users: list[str] | None = None,
+    results: ProcessingResults, operation: str, checkpoint_id: str
 ) -> None:
     """List users who need another run and write them to a retry file.
 
     The file is written to the current directory as
-    failed_<operation>_<checkpoint_id>.txt, one resolved user ID per line.
+    failed_<operation>_<checkpoint_id>.txt, one user ID or email per line.
     Use it as the input file for a new run with the same env and flags.
     Re-running block on a user who is already blocked is safe: it retries the
     session and grant revocation.
 
     Args:
-        failed_users: Resolved user IDs whose primary operation failed
+        results: Cumulative results of the run
         operation: Operation that was performed
         checkpoint_id: Checkpoint ID, used to give the retry file a unique name
-        revocation_incomplete: Users who were blocked, but whose sessions or
-            grants were not all revoked
-        rotation_failed_users: Users who still have their old password
     """
-    revocation_incomplete = revocation_incomplete or []
-    rotation_failed_users = rotation_failed_users or []
     # A user can have several problems, but needs only one retry
     retry_ids = [
-        *dict.fromkeys(failed_users + revocation_incomplete + rotation_failed_users)
+        *dict.fromkeys(
+            results.failed_users
+            + results.revocation_incomplete
+            + results.rotation_failed_users
+            + results.force_otp_failed  # listed in the operation summary
+        )
     ]
     if not retry_ids:
         return
 
-    if failed_users:
+    if results.failed_users:
         _print_user_ids(
-            f"\nThe {operation} operation failed for {len(failed_users)} users:",
-            failed_users,
+            f"\nThe {operation} operation failed for "
+            f"{len(results.failed_users)} users:",
+            results.failed_users,
         )
-    if revocation_incomplete:
+    if results.revocation_incomplete:
         _print_user_ids(
-            f"\nBlocked, but revocation incomplete ({len(revocation_incomplete)}): "
+            "\nBlocked, but revocation incomplete "
+            f"({len(results.revocation_incomplete)}): "
             "these users are blocked, but some sessions or grants were not revoked:",
-            revocation_incomplete,
+            results.revocation_incomplete,
         )
-    if rotation_failed_users:
+    if results.rotation_failed_users:
         _print_user_ids(
-            f"\nPassword rotation failed ({len(rotation_failed_users)}): "
+            f"\nPassword rotation failed ({len(results.rotation_failed_users)}): "
             "these users still have their old password:",
-            rotation_failed_users,
+            results.rotation_failed_users,
         )
 
     _write_retry_file(retry_ids, operation, checkpoint_id)
@@ -1221,6 +1229,7 @@ def _process_single_user(
         # An API call refused the ID before changing anything. Record it and
         # keep going, so one bad ID cannot stop the whole run.
         results["invalid_user_ids"].append(f"{resolved_user_id} ({e})")
+        results["failed_users"].append(user_id)
         results["skipped_count"] += 1
         return
 
@@ -1299,6 +1308,9 @@ def _resolve_user_identifier_for_batch(
             results["invalid_user_ids"].append(
                 f"{resolved_ids[0]} (resolved from {user_id})"
             )
+            # Unlike a typing mistake in the file, this is a real user who was
+            # not changed. The email goes to the retry file, as the ID can't work.
+            results["failed_users"].append(user_id)
             return None
 
         return resolved_ids[0]
@@ -1433,7 +1445,7 @@ def _connection_of(user_id: str, client: Auth0Client) -> str:
     """Name of the user's main connection, or "unknown" if it can't be read."""
     try:
         user = get_user_details(user_id, client)
-    except (UserLookupError, AuthenticationError):
+    except (UserLookupError, AuthenticationError, ValueError):
         # Only decorates the summary. The run itself is already done.
         return "unknown"
     identities = user.get("identities") if user else None

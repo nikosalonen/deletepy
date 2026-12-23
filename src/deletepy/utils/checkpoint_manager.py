@@ -633,9 +633,25 @@ class CheckpointManager:
         print(f"  Not Found: {results.not_found_count}")
         print(f"  Multiple Users: {results.multiple_users_count}")
 
-        # Only surfaced when non-empty: for a run interrupted before the
-        # summary printed, this is the sole way to recover which users the
-        # force-OTP flag did not land on.
+        self._print_user_lists(results)
+
+        if results.errors:
+            print("\nRecent Errors:")
+            for error in results.errors[-3:]:  # Show last 3 errors
+                print(f"  - {error.get('error', 'Unknown error')}")
+
+        print("")
+
+    def _print_user_lists(self, results: ProcessingResults) -> None:
+        """Print every list of users that isn't empty.
+
+        For a run that stopped before its summary, this is the only way to see
+        which users failed or were skipped.
+        """
+        several_accounts = [
+            f"{email}: {', '.join(user_ids)}"
+            for email, user_ids in results.multiple_users.items()
+        ]
         for label, user_ids in (
             ("Force-OTP Failed", results.force_otp_failed),
             ("Force-OTP Orphaned", results.force_otp_orphaned),
@@ -644,18 +660,15 @@ class CheckpointManager:
             ("No Password To Rotate", results.users_without_database),
             ("Unblocked Users", results.unblocked_users),
             ("Failed Users", results.failed_users),
+            ("Failed Deletes And Unlinks", results.failed_social_changes),
+            ("Not Found In Auth0", results.not_found_users),
+            ("Invalid IDs", results.invalid_user_ids),
+            ("Emails With Several Accounts", several_accounts),
         ):
             if user_ids:
                 print(f"  {label}: {len(user_ids)}")
                 for user_id in user_ids:
                     print(f"    - {user_id}")
-
-        if results.errors:
-            print("\nRecent Errors:")
-            for error in results.errors[-3:]:  # Show last 3 errors
-                print(f"  - {error.get('error', 'Unknown error')}")
-
-        print("")
 
     def get_checkpoint_size(self, checkpoint_id: str) -> int:
         """Get the size of a checkpoint file in bytes.

@@ -1,6 +1,8 @@
 """Tests for batch_ops identity unlinking and detached-user sweep."""
 
+from typing import Any
 from unittest.mock import patch
+from urllib.parse import unquote
 
 import pytest
 
@@ -18,13 +20,14 @@ from src.deletepy.operations.batch_ops import (
 )
 
 
-def _empty_results() -> dict[str, int]:
+def _empty_results() -> dict[str, Any]:
     return {
         "unlinked_count": 0,
         "failed_unlinks": 0,
         "orphaned_users_deleted": 0,
         "orphaned_users_failed": 0,
         "orphaned_users_lookup_failed": 0,
+        "failures": [],
     }
 
 
@@ -414,20 +417,40 @@ def test_sweep_warns_when_shutdown_aborts_mid_loop(
 # ---------- user IDs with dots or extra segments ----------
 
 
+def _found(provider: str, social_id: str) -> dict[str, str]:
+    """A search result for a user whose only identity is the social one."""
+    return {
+        "user_id": f"{provider}|{social_id}",
+        "matching_provider": provider,
+        "social_id": social_id,
+    }
+
+
+def _only_a_social_identity(encoded_id: str) -> APIResponse:
+    """GET /users/{id} for a user whose only identity is the social one."""
+    provider, _, social_id = unquote(encoded_id).partition("|")
+    user = {
+        "user_id": f"{provider}|{social_id}",
+        "identities": [_social_identity(provider, social_id)],
+    }
+    return APIResponse(success=True, status_code=200, data=user)
+
+
 def test_handle_user_deletions_continues_past_apple_user(mock_client):
     """An Apple user ID (contains dots) must not stop the deletion loop."""
     mock_client.get_user_sessions.return_value = APIResponse(
         success=True, status_code=200, data={"sessions": []}
     )
     mock_client.delete_user.return_value = APIResponse(success=True, status_code=204)
+    mock_client.get_user.side_effect = _only_a_social_identity
     users = [
-        {"user_id": "apple|001234.0a1b2c3d.1234"},
-        {"user_id": "google-oauth2|123"},
+        _found("apple", "001234.0a1b2c3d.1234"),
+        _found("google-oauth2", "123"),
     ]
 
     results = _handle_user_deletions(users, mock_client)
 
-    assert results == {"deleted_count": 2, "failed_deletions": 0}
+    assert (results["deleted_count"], results["failures"]) == (2, [])
     mock_client.delete_user.assert_any_call("apple%7C001234.0a1b2c3d.1234")
     mock_client.delete_user.assert_any_call("google-oauth2%7C123")
 
@@ -523,11 +546,13 @@ def test_handle_user_deletions_continues_past_rejected_user_id(mock_client):
         success=True, status_code=200, data={"sessions": []}
     )
     mock_client.delete_user.return_value = APIResponse(success=True, status_code=204)
-    users = [{"user_id": "samlp|shib|abc/def="}, {"user_id": "google-oauth2|123"}]
+    mock_client.get_user.side_effect = _only_a_social_identity
+    users = [_found("samlp", "shib|abc/def="), _found("google-oauth2", "123")]
 
     results = _handle_user_deletions(users, mock_client)
 
-    assert results == {"deleted_count": 1, "failed_deletions": 1}
+    assert (results["deleted_count"], results["failed_deletions"]) == (1, 1)
+    assert "samlp|shib|abc/def=" in results["failures"][0]
 
 
 @patch("src.deletepy.operations.batch_ops.delete_user")
@@ -633,11 +658,11 @@ def test_unlink_in_dev_runs_without_a_prompt(mock_client):
         ) as mock_confirm,
         patch(
             "src.deletepy.operations.batch_ops._handle_user_deletions",
-            return_value={"deleted_count": 1, "failed_deletions": 0},
+            return_value={"deleted_count": 1, "failures": []},
         ) as mock_del,
         patch(
             "src.deletepy.operations.batch_ops._handle_identity_unlinking",
-            return_value={},
+            return_value={"failures": []},
         ),
         patch("src.deletepy.operations.batch_ops._print_operations_summary"),
     ):

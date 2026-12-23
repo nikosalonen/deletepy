@@ -149,6 +149,56 @@ def test_empty_input_file_is_refused_on_resume(cli):
     assert _saved(cli)["remaining_items"] == ["auth0|OLD"]
 
 
+@pytest.mark.parametrize(
+    ("command", "good", "bad"),
+    [
+        ("export-last-login", "a@example.com", "b@@example"),
+        ("fetch-emails", "auth0|1", "a@example.com"),
+    ],
+)
+def test_input_file_of_an_export_is_checked_on_resume(cli, command, good, bad):
+    cli.auth0 = FakeAuth0(make_user("auth0|1", email="a@example.com"))
+    cli.write("old.txt", good)
+    cli.write("new.txt", good, bad)
+    cli.auth0.intercept = lambda *_: 401
+    cli.run(command, "old.txt")
+    cli.auth0.intercept = lambda *_: None
+
+    cli.run(
+        "checkpoint",
+        "resume",
+        _saved(cli)["checkpoint_id"],
+        "--input-file",
+        "new.txt",
+        answer="y\n",
+    )
+
+    assert _saved(cli)["processed_items"] == [good]
+
+
+def test_input_file_is_refused_for_an_unlink_run(cli):
+    """Users found for the old file are saved, and would still be deleted."""
+    cli.auth0 = FakeAuth0(make_user("facebook|WRONG"), make_user("facebook|RIGHT"))
+    cli.write("s.txt", "WRONG")
+    cli.write("fixed.txt", "RIGHT")
+    cli.run("unlink-social-ids", "s.txt", "prod", answer="no\n")
+    saved = _saved(cli)
+
+    result = cli.run(
+        "checkpoint",
+        "resume",
+        saved["checkpoint_id"],
+        "--input-file",
+        "fixed.txt",
+        answer="y\nunlink\n",
+    )
+
+    assert result.exit_code == 1
+    assert "deletepy unlink-social-ids fixed.txt prod" in result.output
+    assert set(cli.auth0.users) == {"facebook|WRONG", "facebook|RIGHT"}
+    assert _saved(cli) == saved
+
+
 def test_resuming_a_missing_checkpoint_fails(cli):
     assert cli.run("checkpoint", "resume", "batch_delete_dev_x").exit_code == 1
 

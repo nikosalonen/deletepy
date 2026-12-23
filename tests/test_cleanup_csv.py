@@ -329,6 +329,141 @@ class TestConversionToUserIds:
         assert self._cleaned(cli) == [f"auth0|{i}" for i in range(5)]
         assert len(cli.tokens) == 1
 
+    @pytest.mark.parametrize("encoded", ["jane_at_example.com", "jane__example.com"])
+    @pytest.mark.parametrize("problem", ["failed", "several users", "no user"])
+    @pytest.mark.parametrize("env", [["dev"], []], ids=["argument", "prompt"])
+    def test_encoded_username_never_becomes_another_person(
+        self, cli, encoded, problem, env
+    ):
+        """jane@example.com is an address of somebody else."""
+        janes = {"failed": 1, "several users": 2, "no user": 0}[problem]
+        cli.auth0 = FakeAuth0(
+            make_user("auth0|other", email="jane@example.com"),
+            *(make_user(f"auth0|j{n}", username=encoded) for n in range(janes)),
+        )
+        if problem == "failed":
+            cli.auth0.intercept = lambda method, path, _: (
+                500 if path == "/api/v2/users" else None
+            )
+        cli.write("ids.csv", encoded)
+
+        result = cli.run("cleanup-csv", "ids.csv", *env, answer="dev\n")
+
+        assert result.exit_code == 1
+        assert self._cleaned(cli) == [encoded]
+        assert "could not be converted" in result.stdout
+
+    def test_encoded_value_in_an_email_column_is_looked_up(self, cli):
+        cli.auth0 = FakeAuth0(
+            make_user("auth0|1", username="jane_at_example.com", email="jane@work.fi")
+        )
+        cli.write("ids.csv", "id,email", "1,jane_at_example.com", "2,bob@example.com")
+
+        cli.run("cleanup-csv", "ids.csv", "dev", "--output-type", "email")
+
+        assert self._cleaned(cli) == ["jane@work.fi", "bob@example.com"]
+
+    def test_decoding_without_an_environment_is_called_a_guess(self, cli):
+        cli.write("ids.csv", "jane_at_example.com")
+
+        result = cli.run("cleanup-csv", "ids.csv", answer="\n")
+
+        assert self._cleaned(cli) == ["jane@example.com"]
+        assert "guess" in result.stdout
+
+    @pytest.mark.parametrize("header", ["user_id", "userId", "detail.data.user_id"])
+    def test_empty_cell_uses_the_user_id_of_the_row(self, cli, header):
+        cli.auth0 = FakeAuth0(make_user("auth0|1", email="a@example.com"))
+        cli.write("ids.csv", f"{header},email", "auth0|1,", "auth0|2,b@example.com")
+
+        result = cli.run("cleanup-csv", "ids.csv", "dev", "--output-type", "email")
+
+        assert result.exit_code == 0, result.output
+        assert self._cleaned(cli) == ["a@example.com", "b@example.com"]
+
+    @pytest.mark.parametrize("env", [["dev"], []])
+    def test_row_without_any_identifier_is_reported(self, cli, env):
+        cli.write("ids.csv", "user_id,note", "auth0|1,x", ",y", ",", "auth0|2,z")
+
+        result = cli.run("cleanup-csv", "ids.csv", *env)
+
+        assert result.exit_code == 1
+        assert self._cleaned(cli) == ["auth0|1", "auth0|2"]
+        assert "line 3" in result.stdout
+        assert "line 4" not in result.stdout, "an empty row is not a user"
+
+    def test_empty_username_is_reported(self, cli):
+        cli.write("ids.csv", "user_id,user_name", "auth0|1,jane", "auth0|2,")
+
+        result = cli.run("cleanup-csv", "ids.csv", "--output-type", "username")
+
+        assert result.exit_code == 1
+        assert self._cleaned(cli) == ["jane"]
+        assert "line 3" in result.stdout
+
+
+class TestListWithSeveralColumns:
+    """A file without a header must not lose its first user."""
+
+    @pytest.mark.parametrize(
+        ("lines", "expected"),
+        [
+            (["david@example.com,David", "b@example.com,Bo"], "email"),
+            (["auth0|1,david@example.com", "auth0|2,b@example.com"], "user_id"),
+            (["David,david@example.com", "Bo,b@example.com"], "email"),
+            (['"auth0|1","Id, David"', '"auth0|2","Bo"'], "user_id"),
+            (["10157490928027692,David", "10157490928027693,Bo"], "number"),
+        ],
+    )
+    def test_every_line_gives_its_identifier(self, tmp_path, lines, expected):
+        path = tmp_path / "ids.csv"
+        path.write_text("\n".join(lines) + "\n")
+
+        result = extract_identifiers_from_csv(str(path), interactive=False)
+
+        assert (
+            result
+            == {
+                "email": ["david@example.com", "b@example.com"],
+                "user_id": ["auth0|1", "auth0|2"],
+                "number": ["10157490928027692", "10157490928027693"],
+            }[expected]
+        )
+
+    def test_email_output_takes_the_email_of_a_line(self, tmp_path):
+        path = tmp_path / "ids.csv"
+        path.write_text("auth0|1,a@example.com\nauth0|2,b@example.com\n")
+
+        result = extract_identifiers_from_csv(
+            str(path), output_type="email", interactive=False
+        )
+
+        assert result == ["a@example.com", "b@example.com"]
+
+    @pytest.mark.parametrize(
+        "header", ["ip,userId,userName", "timestamp,detail.data.user_id", "Email,Name"]
+    )
+    def test_header_is_still_recognized(self, tmp_path, header):
+        path = tmp_path / "ids.csv"
+        cells = [
+            "auth0|1" if "id" in h.lower() else "x@y.fi" for h in header.split(",")
+        ]
+        path.write_text(f"{header}\n{','.join(cells)}\n")
+
+        result = extract_identifiers_from_csv(str(path), interactive=False)
+
+        assert result == (["auth0|1"] if "auth0|1" in cells else ["x@y.fi"])
+
+
+def test_failed_lookup_returns_the_encoded_username(cli):
+    from deletepy import resolve_encoded_username
+
+    cli.auth0.intercept = lambda *_: 500
+
+    assert resolve_encoded_username("jane_at_example.com", "dev") == (
+        "jane_at_example.com"
+    )
+
 
 class TestWriteIdentifiersToFile:
     def test_writes_identifiers_to_file(self):
