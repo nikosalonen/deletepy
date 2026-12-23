@@ -3,14 +3,14 @@
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, cast
+from typing import cast
 
 import click
 
 from ..core.auth import get_access_token
 from ..core.auth0_client import Auth0Client, create_client_from_token
 from ..core.config import get_base_url, get_env_config
-from ..core.exceptions import AuthConfigError
+from ..core.exceptions import AuthConfigError, UserLookupError
 from ..models.checkpoint import Checkpoint, CheckpointStatus, OperationType
 from ..operations.batch_ops import (
     CheckpointOperationConfig,
@@ -34,6 +34,7 @@ from ..operations.user_ops import (
 )
 from ..utils.auth_utils import looks_like_email
 from ..utils.checkpoint_manager import CheckpointManager
+from ..utils.checkpoint_utils import save_checkpoint_or_stop
 from ..utils.display_utils import (
     CYAN,
     GREEN,
@@ -51,6 +52,7 @@ _BATCH_OPERATION_NAMES = {
     OperationType.BATCH_DELETE: "delete",
     OperationType.BATCH_BLOCK: "block",
     OperationType.BATCH_REVOKE_GRANTS: "revoke-grants-only",
+    OperationType.BATCH_ROTATE_PASSWORD: "rotate-password",
 }
 
 
@@ -73,7 +75,12 @@ class OperationHandler:
         Returns:
             Auth0Client: Authenticated client
         """
-        return create_client_from_token(get_access_token(env), get_base_url(env), env)
+        return create_client_from_token(
+            get_access_token(env),
+            get_base_url(env),
+            env,
+            token_provider=lambda: get_access_token(env),
+        )
 
     def _setup_auth_and_files(
         self, input_file: Path, env: str
@@ -91,7 +98,8 @@ class OperationHandler:
             Exception: If setup fails
         """
         client = self._create_client_for_env(env)
-        user_ids = list(read_user_ids_generator(str(input_file)))
+        # A repeated line would fail the second time, e.g. deleting a user twice
+        user_ids = list(dict.fromkeys(read_user_ids_generator(str(input_file))))
         return client, user_ids
 
     def _handle_operation_error(self, error: Exception, operation_name: str) -> None:
@@ -104,25 +112,41 @@ class OperationHandler:
         click.echo(f"{RED}{operation_name} failed: {error}{RESET}", err=True)
         sys.exit(1)
 
-    def _fetch_user_emails(self, user_ids: list[str], client: Auth0Client) -> list[str]:
-        """Fetch email addresses for a list of user IDs.
+    def _fetch_user_emails(
+        self, user_ids: list[str], client: Auth0Client
+    ) -> tuple[list[str], list[str], list[str]]:
+        """Get the email address of each input line.
 
         Args:
-            user_ids: List of Auth0 user IDs
+            user_ids: List of Auth0 user IDs. Email addresses are used as they are.
             client: Auth0 API client
 
         Returns:
-            list: Email addresses found
+            tuple: (emails, skipped, failed). Skipped lines have no email
+            address, failed lines could not be looked up.
         """
         click.echo(f"\n{CYAN}Fetching user emails...{RESET}")
-        emails = []
+        emails: list[str] = []
+        skipped: list[str] = []
+        failed: list[str] = []
         with live_progress(len(user_ids), "Fetching emails") as advance:
             for user_id in user_ids:
-                email = get_user_email(user_id, client)
-                if email:
-                    emails.append(email)
+                try:
+                    email = (
+                        user_id
+                        if looks_like_email(user_id)
+                        else get_user_email(user_id, client)
+                    )
+                    if email:
+                        emails.append(email)
+                    else:
+                        skipped.append(f"{user_id} (no such user, or no email)")
+                except UserLookupError:
+                    failed.append(user_id)
+                except ValueError:
+                    skipped.append(f"{user_id} (not a user ID)")
                 advance()
-        return emails
+        return emails, skipped, failed
 
     def _calculate_export_parameters(self, num_emails: int) -> tuple[int, float]:
         """Calculate optimal export parameters.
@@ -182,6 +206,7 @@ class OperationHandler:
             "block": "Blocking users",
             "delete": "Deleting users",
             "revoke-grants-only": "Revoking grants and sessions",
+            "rotate-password": "Rotating passwords",
         }.get(operation, "Processing users")
 
     def _confirm_production_operation(
@@ -316,7 +341,10 @@ class OperationHandler:
                 if test_api:
                     click.echo(f"{GREEN}✓ API access test successful{RESET}")
             else:
-                click.echo(f"{RED}✗ Auth0 credentials test failed{RESET}", err=True)
+                click.echo(
+                    f"{RED}✗ Auth0 credentials test failed: {result['details']}{RESET}",
+                    err=True,
+                )
             return cast(bool, result["success"])
         except Exception as e:
             click.echo(f"{RED}Doctor check failed: {e}{RESET}", err=True)
@@ -331,40 +359,52 @@ class OperationHandler:
             )
 
             # Use checkpoint-enabled operation
+            manager = CheckpointManager()
             config = CheckpointOperationConfig(
-                client=client,
-                env=env,
+                client=client, env=env, checkpoint_manager=manager
             )
 
             checkpoint_id = check_unblocked_users_with_checkpoints(
                 user_ids=user_ids, config=config
             )
-
-            if checkpoint_id:
-                click.echo(f"\n{YELLOW}Operation was interrupted. Resume with:{RESET}")
-                click.echo(f"  deletepy checkpoint resume {checkpoint_id}")
+            self._exit_unless_successful(checkpoint_id, manager)
 
         except KeyboardInterrupt:
             click.echo(
                 f"\n{YELLOW}Check unblocked operation interrupted by user.{RESET}"
             )
-            sys.exit(0)
+            sys.exit(1)
         except Exception as e:
             self._handle_operation_error(e, "Check unblocked users")
 
-    def handle_check_domains(self, input_file: Path, env: str) -> None:
-        """Handle check domains operation."""
+    def handle_check_domains(
+        self,
+        input_file: Path,
+        env: str,
+        allowed: list[str] | None = None,
+        blocked: list[str] | None = None,
+    ) -> None:
+        """Handle check domains operation. Exits with 1 if any lookup failed."""
         try:
             client, user_ids = self._setup_auth_and_files(input_file, env)
-            emails = self._fetch_user_emails(user_ids, client)
+            emails, skipped, failed = self._fetch_user_emails(user_ids, client)
 
-            if not emails:
+            if emails:
+                click.echo(f"\n{CYAN}Checking {len(emails)} email domains...{RESET}")
+                check_email_domains(emails, allowed, blocked)
+            else:
                 click.echo("No valid emails found to check.")
-                return
 
-            click.echo(f"\n{CYAN}Checking {len(emails)} email domains...{RESET}")
-            results = check_email_domains(emails)
-            self._print_domain_results(results, emails)
+            for title, lines in (
+                ("Skipped", skipped),
+                ("Users that could not be looked up", failed),
+            ):
+                if lines:
+                    click.echo(f"\n{YELLOW}{title} ({len(lines)}):{RESET}")
+                    for line in lines:
+                        click.echo(f"  {line}")
+            if failed:
+                sys.exit(1)
 
         except Exception as e:
             self._handle_operation_error(e, "Check domains")
@@ -471,25 +511,24 @@ class OperationHandler:
             )
 
             # Use checkpoint-enabled operation
+            manager = CheckpointManager()
             config = ExportWithCheckpointsConfig(
                 client=client,
                 env=env,
                 connection=connection,
                 output_file=output_file,
                 batch_size=batch_size,
+                checkpoint_manager=manager,
             )
 
             checkpoint_id = export_users_last_login_to_csv_with_checkpoints(
                 emails=emails, config=config
             )
-
-            if checkpoint_id:
-                click.echo(f"\n{YELLOW}Operation was interrupted. Resume with:{RESET}")
-                click.echo(f"  deletepy checkpoint resume {checkpoint_id}")
+            self._exit_unless_successful(checkpoint_id, manager)
 
         except KeyboardInterrupt:
             click.echo(f"\n{YELLOW}Export operation interrupted by user.{RESET}")
-            sys.exit(0)
+            sys.exit(1)
         except Exception as e:
             self._handle_operation_error(e, "Export last login")
 
@@ -524,23 +563,22 @@ class OperationHandler:
                 fetch_emails_with_checkpoints,
             )
 
+            manager = CheckpointManager()
             config = FetchEmailsConfig(
                 client=client,
                 env=env,
                 output_file=output_file,
+                checkpoint_manager=manager,
             )
 
             checkpoint_id = fetch_emails_with_checkpoints(
                 user_ids=validated_user_ids, config=config
             )
-
-            if checkpoint_id:
-                click.echo(f"\n{YELLOW}Operation was interrupted. Resume with:{RESET}")
-                click.echo(f"  deletepy checkpoint resume {checkpoint_id}")
+            self._exit_unless_successful(checkpoint_id, manager)
 
         except KeyboardInterrupt:
             click.echo(f"\n{YELLOW}Fetch emails operation interrupted by user.{RESET}")
-            sys.exit(0)
+            sys.exit(1)
         except Exception as e:
             self._handle_operation_error(e, "Fetch emails")
 
@@ -552,7 +590,7 @@ class OperationHandler:
         dry_run: bool = False,
         options: UserOperationOptions | None = None,
     ) -> None:
-        """Handle user operations (block, delete, revoke-grants-only)."""
+        """Handle a bulk operation on the users in a file, such as block."""
         options = options or UserOperationOptions()
         try:
             client, user_ids = self._setup_auth_and_files(input_file, env)
@@ -574,28 +612,40 @@ class OperationHandler:
 
             click.echo(f"\n{CYAN}{operation_display}...{RESET}")
 
-            # Use checkpoint-enabled batch operation
-            checkpoint_id = batch_user_operations_with_checkpoints(
-                user_ids=user_ids,
-                client=client,
-                operation=operation,
-                env=env,
-                options=options,
-            )
-            self._exit_if_stopped(checkpoint_id)
+            self._execute_actual_operation(user_ids, client, operation, options)
 
         except Exception as e:
             self._handle_operation_error(e, f"User {operation}")
 
+    def _exit_unless_successful(
+        self, checkpoint_id: str | None, manager: CheckpointManager
+    ) -> None:
+        """Exit with code 1 when a run stopped early or failed for some users.
+
+        Args:
+            checkpoint_id: ID returned by the operation, or None if it finished
+            manager: The manager the run saved its checkpoint with
+        """
+        self._exit_if_stopped(checkpoint_id)
+        checkpoint = manager.last_checkpoint
+        if checkpoint and checkpoint.results.has_failures:
+            click.echo(
+                f"\n{RED}The run finished, but not every user succeeded. "
+                f"Details: deletepy checkpoint details "
+                f"{checkpoint.checkpoint_id}{RESET}",
+                err=True,
+            )
+            sys.exit(1)
+
     def _exit_if_stopped(self, checkpoint_id: str | None) -> None:
-        """Exit with code 1 when a batch user operation stopped before the end.
+        """Exit with code 1 when an operation stopped before the end.
 
         A stop (Ctrl-C or SIGTERM) or an error returns the checkpoint ID
         instead of None. Exiting 0 then would let scripts and CI treat a run
         that left users unprocessed as a success.
 
         Args:
-            checkpoint_id: ID returned by batch_user_operations_with_checkpoints
+            checkpoint_id: ID returned by the operation, or None if it finished
         """
         if not checkpoint_id:
             return
@@ -606,7 +656,11 @@ class OperationHandler:
         sys.exit(1)
 
     def handle_unlink_social_ids(
-        self, input_file: Path, env: str, dry_run: bool = False
+        self,
+        input_file: Path,
+        env: str,
+        dry_run: bool = False,
+        provider: str | None = None,
     ) -> None:
         """Handle unlink social IDs operation."""
         try:
@@ -626,14 +680,14 @@ class OperationHandler:
                 return
 
             if dry_run:
-                self._handle_social_dry_run_preview(social_ids, client, env)
+                self._handle_social_dry_run_preview(social_ids, client, env, provider)
                 return
 
-            self._run_social_unlink(social_ids, client, env)
+            self._run_social_unlink(social_ids, client, env, provider)
 
         except KeyboardInterrupt:
             click.echo(f"\n{YELLOW}Social media ID search interrupted by user.{RESET}")
-            sys.exit(0)
+            sys.exit(1)
         except Exception as e:
             self._handle_operation_error(e, "Find social IDs")
 
@@ -671,7 +725,7 @@ class OperationHandler:
                 )
         except Exception as e:
             click.echo(f"{RED}Error during dry-run preview: {e}{RESET}", err=True)
-            return
+            sys.exit(1)
 
         if result.success_count == 0:
             click.echo(f"\n{YELLOW}No users would be processed. Nothing to run.{RESET}")
@@ -687,16 +741,20 @@ class OperationHandler:
         self._execute_actual_operation(user_ids, client, operation, options)
 
     def _handle_social_dry_run_preview(
-        self, social_ids: list[str], client: Auth0Client, env: str
+        self,
+        social_ids: list[str],
+        client: Auth0Client,
+        env: str,
+        provider: str | None = None,
     ) -> None:
         """Preview a social unlink, then offer to run it for real."""
         try:
             results = preview_social_unlink_operations(
-                social_ids, client, show_details=True
+                social_ids, client, show_details=True, provider=provider
             )
         except Exception as e:
             click.echo(f"{RED}Error during dry-run preview: {e}{RESET}", err=True)
-            return
+            sys.exit(1)
 
         affected = results["users_to_delete"] + results["identities_to_unlink"]
         if affected == 0:
@@ -712,10 +770,14 @@ class OperationHandler:
                 " The users are looked up again, then you type 'unlink' to confirm."
             )
         if confirm_action(question):
-            self._run_social_unlink(social_ids, client, env)
+            self._run_social_unlink(social_ids, client, env, provider)
 
     def _run_social_unlink(
-        self, social_ids: list[str], client: Auth0Client, env: str
+        self,
+        social_ids: list[str],
+        client: Auth0Client,
+        env: str,
+        provider: str | None = None,
     ) -> None:
         """Run the real social unlink with checkpoints.
 
@@ -723,13 +785,14 @@ class OperationHandler:
         found what will change.
         """
         click.echo(f"\n{CYAN}Looking up users for the social unlink...{RESET}")
-        config = CheckpointOperationConfig(client=client, env=env)
-        checkpoint_id = find_users_by_social_media_ids_with_checkpoints(
-            social_ids=social_ids, config=config, auto_delete=True
+        manager = CheckpointManager()
+        config = CheckpointOperationConfig(
+            client=client, env=env, checkpoint_manager=manager
         )
-        if checkpoint_id:
-            click.echo(f"\n{YELLOW}Operation was interrupted. Resume with:{RESET}")
-            click.echo(f"  deletepy checkpoint resume {checkpoint_id}")
+        checkpoint_id = find_users_by_social_media_ids_with_checkpoints(
+            social_ids=social_ids, config=config, auto_delete=True, provider=provider
+        )
+        self._exit_unless_successful(checkpoint_id, manager)
 
     def _confirm_after_preview(
         self,
@@ -760,8 +823,9 @@ class OperationHandler:
         operation: str,
         options: UserOperationOptions | None = None,
     ) -> None:
-        """Execute the actual operation after dry-run preview."""
+        """Run the operation with checkpoints. Exits with 1 if any user failed."""
         env = client.context.env
+        manager = CheckpointManager()
 
         # Use checkpoint-enabled batch operation
         checkpoint_id = batch_user_operations_with_checkpoints(
@@ -769,49 +833,10 @@ class OperationHandler:
             client=client,
             operation=operation,
             env=env,
+            checkpoint_manager=manager,
             options=options or UserOperationOptions(),
         )
-        self._exit_if_stopped(checkpoint_id)
-
-    def _print_domain_results(self, results: dict[str, Any], emails: list[str]) -> None:
-        """Print domain check results summary."""
-        # Print summary
-        blocked = [email for email, status in results.items() if "BLOCKED" in status]
-        unresolvable = [
-            email for email, status in results.items() if "UNRESOLVABLE" in status
-        ]
-        allowed = [email for email, status in results.items() if "ALLOWED" in status]
-        ignored = [email for email, status in results.items() if "IGNORED" in status]
-        invalid = [email for email, status in results.items() if "INVALID" in status]
-        error = [email for email, status in results.items() if "ERROR" in status]
-
-        click.echo("\nDomain Check Summary:")
-        click.echo(f"Total emails checked: {len(emails)}")
-
-        if blocked:
-            click.echo(f"\nBlocked domains ({len(blocked)}):")
-            for email in blocked:
-                click.echo(f"  {email}")
-        if unresolvable:
-            click.echo(f"\nUnresolvable domains ({len(unresolvable)}):")
-            for email in unresolvable:
-                click.echo(f"  {email}")
-        if allowed:
-            click.echo(f"\nAllowed domains ({len(allowed)}):")
-            for email in allowed:
-                click.echo(f"  {email}")
-        if ignored:
-            click.echo(f"\nIgnored domains ({len(ignored)}):")
-            for email in ignored:
-                click.echo(f"  {email}")
-        if invalid:
-            click.echo(f"\nInvalid emails ({len(invalid)}):")
-            for email in invalid:
-                click.echo(f"  {email}")
-        if error:
-            click.echo(f"\nErrors checking domains ({len(error)}):")
-            for email in error:
-                click.echo(f"  {email}")
+        self._exit_unless_successful(checkpoint_id, manager)
 
     def _parse_operation_type(self, operation_type: str | None) -> OperationType | None:
         """Parse operation type string to enum.
@@ -831,6 +856,7 @@ class OperationHandler:
             "batch-delete": OperationType.BATCH_DELETE,
             "batch-block": OperationType.BATCH_BLOCK,
             "batch-revoke-grants": OperationType.BATCH_REVOKE_GRANTS,
+            "batch-rotate-password": OperationType.BATCH_ROTATE_PASSWORD,
             "social-unlink": OperationType.SOCIAL_UNLINK,
             "check-unblocked": OperationType.CHECK_UNBLOCKED,
             "check-domains": OperationType.CHECK_DOMAINS,
@@ -904,18 +930,25 @@ class OperationHandler:
             checkpoint = manager.load_checkpoint(checkpoint_id)
             if not checkpoint:
                 click.echo(f"{RED}Checkpoint not found: {checkpoint_id}{RESET}")
-                return
+                sys.exit(1)
 
             # Check if checkpoint is resumable
             if not checkpoint.is_resumable():
                 click.echo(
                     f"{RED}Cannot resume checkpoint {checkpoint_id}: {checkpoint.status.value}{RESET}"
                 )
+                sys.exit(1)
+
+            if input_file and not self._replace_remaining_items(checkpoint, input_file):
                 return
 
             # Before reactivating, so a declined resume leaves the checkpoint as it was
             if not self._resume_is_allowed(checkpoint):
                 return
+
+            # The operation reads the checkpoint from disk again
+            if input_file:
+                save_checkpoint_or_stop(manager, checkpoint)
 
             # Reactivate checkpoint if it was cancelled or failed
             if checkpoint.status in (
@@ -924,15 +957,50 @@ class OperationHandler:
             ):
                 manager.reactivate_checkpoint(checkpoint)
 
-            # Override input file if provided
-            if input_file:
-                checkpoint.config.input_file = str(input_file)
-
             # Dispatch to appropriate operation
             self._dispatch_checkpoint_resume(checkpoint, manager)
 
         except Exception as e:
             self._handle_operation_error(e, "Resume checkpoint")
+
+    def _replace_remaining_items(
+        self, checkpoint: Checkpoint, input_file: Path
+    ) -> bool:
+        """Swap the checkpoint's remaining items for the lines of a new file.
+
+        Items that were already processed stay as they are. Nothing is saved
+        here, so a declined resume leaves the checkpoint file unchanged.
+
+        Args:
+            checkpoint: The checkpoint being resumed
+            input_file: File with the new items
+
+        Returns:
+            bool: True if the user confirmed the change
+        """
+        items = list(dict.fromkeys(read_user_ids_generator(str(input_file))))
+        if checkpoint.operation_type == OperationType.EXPORT_LAST_LOGIN:
+            items = self._valid_export_lines(items)
+        elif checkpoint.operation_type == OperationType.FETCH_EMAILS:
+            items = self._valid_user_id_lines(items)
+        if not items:
+            click.echo(f"{RED}No usable lines in {input_file}.{RESET}", err=True)
+            sys.exit(1)
+
+        remaining = count_of(len(checkpoint.remaining_items), "remaining item")
+        if not confirm_action(
+            f"Replace the {remaining} with the {len(items)} in {input_file}?"
+        ):
+            return False
+
+        progress = checkpoint.progress
+        checkpoint.remaining_items = items
+        checkpoint.config.input_file = str(input_file)
+        progress.total_items = progress.current_item + len(items)
+        progress.total_batches = progress.current_batch + -(
+            -len(items) // progress.batch_size
+        )
+        return True
 
     def _resume_is_allowed(self, checkpoint: Checkpoint) -> bool:
         """Check the checkpoint's environment and ask for the prod confirmation.
@@ -984,17 +1052,13 @@ class OperationHandler:
             self._resume_check_unblocked(checkpoint, checkpoint_manager)
         elif operation_type == OperationType.SOCIAL_UNLINK:
             self._resume_social_unlink(checkpoint, checkpoint_manager)
-        elif operation_type in [
-            OperationType.BATCH_DELETE,
-            OperationType.BATCH_BLOCK,
-            OperationType.BATCH_REVOKE_GRANTS,
-        ]:
+        elif operation_type in _BATCH_OPERATION_NAMES:
             self._resume_batch_user_operations(checkpoint, checkpoint_manager)
         else:
             click.echo(
                 f"{RED}Resume not supported for operation type: {operation_type.value}{RESET}"
             )
-            return
+            sys.exit(1)
 
     def _resume_export_last_login(
         self, checkpoint: Checkpoint, checkpoint_manager: CheckpointManager
@@ -1031,10 +1095,11 @@ class OperationHandler:
             checkpoint_manager=checkpoint_manager,
         )
 
-        export_users_last_login_to_csv_with_checkpoints(
+        stopped_id = export_users_last_login_to_csv_with_checkpoints(
             emails=checkpoint.remaining_items,
             config=config,
         )
+        self._exit_unless_successful(stopped_id, checkpoint_manager)
 
     def _resume_fetch_emails(
         self, checkpoint: Checkpoint, checkpoint_manager: CheckpointManager
@@ -1071,10 +1136,11 @@ class OperationHandler:
             checkpoint_manager=checkpoint_manager,
         )
 
-        fetch_emails_with_checkpoints(
+        stopped_id = fetch_emails_with_checkpoints(
             user_ids=checkpoint.remaining_items,
             config=config,
         )
+        self._exit_unless_successful(stopped_id, checkpoint_manager)
 
     def _resume_check_unblocked(
         self, checkpoint: Checkpoint, checkpoint_manager: CheckpointManager
@@ -1096,9 +1162,10 @@ class OperationHandler:
             resume_checkpoint_id=checkpoint_id,
             checkpoint_manager=checkpoint_manager,
         )
-        check_unblocked_users_with_checkpoints(
+        stopped_id = check_unblocked_users_with_checkpoints(
             user_ids=checkpoint.remaining_items, config=config
         )
+        self._exit_unless_successful(stopped_id, checkpoint_manager)
 
     def _resume_social_unlink(
         self, checkpoint: Checkpoint, checkpoint_manager: CheckpointManager
@@ -1120,11 +1187,12 @@ class OperationHandler:
             resume_checkpoint_id=checkpoint_id,
             checkpoint_manager=checkpoint_manager,
         )
-        find_users_by_social_media_ids_with_checkpoints(
+        stopped_id = find_users_by_social_media_ids_with_checkpoints(
             social_ids=checkpoint.remaining_items,
             config=config,
             auto_delete=checkpoint.config.auto_delete,
         )
+        self._exit_unless_successful(stopped_id, checkpoint_manager)
 
     def _resume_batch_user_operations(
         self, checkpoint: Checkpoint, checkpoint_manager: CheckpointManager
@@ -1140,7 +1208,7 @@ class OperationHandler:
         checkpoint_id = checkpoint.checkpoint_id
 
         client = self._create_client_for_env(env)
-        stopped_checkpoint_id = batch_user_operations_with_checkpoints(
+        stopped_id = batch_user_operations_with_checkpoints(
             user_ids=checkpoint.remaining_items,
             client=client,
             operation=_BATCH_OPERATION_NAMES[checkpoint.operation_type],
@@ -1148,7 +1216,7 @@ class OperationHandler:
             resume_checkpoint_id=checkpoint_id,
             checkpoint_manager=checkpoint_manager,
         )
-        self._exit_if_stopped(stopped_checkpoint_id)
+        self._exit_unless_successful(stopped_id, checkpoint_manager)
 
     def _confirm_resume_in_prod(self, checkpoint: Checkpoint) -> bool:
         """Ask for the prod confirmation before resuming a batch user operation.
@@ -1209,15 +1277,23 @@ class OperationHandler:
 
         click.echo(f"{GREEN}Deleted {deleted_count} checkpoints.{RESET}")
 
-    def _clean_failed_checkpoints(self, manager: CheckpointManager) -> None:
+    def _clean_failed_checkpoints(
+        self, manager: CheckpointManager, dry_run: bool = False
+    ) -> None:
         """Clean failed checkpoints.
 
         Args:
             manager: Checkpoint manager instance
+            dry_run: Whether to perform a dry run
         """
         # Clean only failed checkpoints
-        deleted_count = manager.clean_failed_checkpoints()
-        if deleted_count > 0:
+        deleted_count = manager.clean_failed_checkpoints(dry_run)
+        if dry_run and deleted_count > 0:
+            click.echo(
+                f"{CYAN}Would delete "
+                f"{count_of(deleted_count, 'failed checkpoint')}.{RESET}"
+            )
+        elif deleted_count > 0:
             click.echo(f"{GREEN}Cleaned {deleted_count} failed checkpoints.{RESET}")
         else:
             click.echo(f"{YELLOW}No failed checkpoints found to clean.{RESET}")
@@ -1296,7 +1372,7 @@ class OperationHandler:
             if clean_all:
                 self._clean_all_checkpoints(manager, dry_run)
             elif failed:
-                self._clean_failed_checkpoints(manager)
+                self._clean_failed_checkpoints(manager, dry_run)
             elif completed:
                 self._clean_completed_checkpoints(manager, dry_run)
             else:

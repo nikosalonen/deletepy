@@ -40,6 +40,8 @@ class CheckpointManager:
         """
         self.checkpoint_dir = Path(checkpoint_dir)
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        # The checkpoint of the current run, so a caller can read its results
+        self.last_checkpoint: Checkpoint | None = None
 
     def generate_checkpoint_id(self, operation_type: OperationType, env: str) -> str:
         """Generate a unique checkpoint ID.
@@ -94,6 +96,7 @@ class CheckpointManager:
         Returns:
             bool: True if successful, False otherwise
         """
+        self.last_checkpoint = checkpoint
         try:
             checkpoint.updated_at = datetime.now()
             checkpoint_path = self.get_checkpoint_path(checkpoint.checkpoint_id)
@@ -133,13 +136,37 @@ class CheckpointManager:
                 print_error(f"Checkpoint not found: {checkpoint_id}")
                 return None
 
-            checkpoint = Checkpoint.load_from_file(checkpoint_path)
+            checkpoint = self._read_checkpoint(checkpoint_path)
             print_success(f"Checkpoint loaded: {checkpoint_id}")
             return checkpoint
 
         except Exception as e:
             print_error(f"Failed to load checkpoint {checkpoint_id}: {e}")
             return None
+
+    @staticmethod
+    def _read_checkpoint(checkpoint_path: Path) -> Checkpoint:
+        """Read a checkpoint file, or its backup if the file is damaged.
+
+        The backup is one save older, so a resume from it repeats the last
+        batch.
+
+        Raises:
+            Exception: If neither file can be read
+        """
+        try:
+            return Checkpoint.load_from_file(checkpoint_path)
+        except Exception as error:
+            backup_path = checkpoint_path.with_suffix(".json.backup")
+            try:
+                checkpoint = Checkpoint.load_from_file(backup_path)
+            except Exception:
+                raise error from None
+            print_warning(
+                f"Checkpoint file {checkpoint_path.name} is damaged ({error}). "
+                "Using its backup, which can be one batch behind."
+            )
+            return checkpoint
 
     def list_checkpoints(
         self,
@@ -165,7 +192,7 @@ class CheckpointManager:
                     continue
 
                 try:
-                    checkpoint = Checkpoint.load_from_file(checkpoint_file)
+                    checkpoint = self._read_checkpoint(checkpoint_file)
 
                     # Apply filters
                     if operation_type and checkpoint.operation_type != operation_type:
@@ -270,16 +297,24 @@ class CheckpointManager:
 
         return deleted_count
 
-    def clean_failed_checkpoints(self) -> int:
+    def clean_failed_checkpoints(self, dry_run: bool = False) -> int:
         """Clean up failed checkpoints.
 
+        Args:
+            dry_run: If True, only show what would be deleted without deleting
+
         Returns:
-            int: Number of checkpoints deleted
+            int: Number of checkpoints deleted (or would be deleted in dry-run)
         """
         deleted_count = 0
 
         try:
             checkpoints = self.list_checkpoints(status=CheckpointStatus.FAILED)
+
+            if dry_run:
+                if checkpoints:
+                    self.display_checkpoints(checkpoints)
+                return len(checkpoints)
 
             for checkpoint in checkpoints:
                 if self.delete_checkpoint(checkpoint.checkpoint_id):
@@ -467,7 +502,7 @@ class CheckpointManager:
         Args:
             checkpoint: Checkpoint to check and update
         """
-        if len(checkpoint.remaining_items) == 0:
+        if len(checkpoint.remaining_items) == 0 and not checkpoint.changes_pending:
             checkpoint.status = CheckpointStatus.COMPLETED
 
     def _update_timestamp(self, checkpoint: Checkpoint) -> None:
@@ -601,22 +636,19 @@ class CheckpointManager:
         # Only surfaced when non-empty: for a run interrupted before the
         # summary printed, this is the sole way to recover which users the
         # force-OTP flag did not land on.
-        if results.force_otp_failed:
-            print(f"  Force-OTP Failed: {len(results.force_otp_failed)}")
-            for user_id in results.force_otp_failed:
-                print(f"    - {user_id}")
-        if results.force_otp_orphaned:
-            print(f"  Force-OTP Orphaned: {len(results.force_otp_orphaned)}")
-            for user_id in results.force_otp_orphaned:
-                print(f"    - {user_id}")
-        if results.revocation_incomplete:
-            print(f"  Revocation Incomplete: {len(results.revocation_incomplete)}")
-            for user_id in results.revocation_incomplete:
-                print(f"    - {user_id}")
-        if results.failed_users:
-            print(f"  Failed Users: {len(results.failed_users)}")
-            for user_id in results.failed_users:
-                print(f"    - {user_id}")
+        for label, user_ids in (
+            ("Force-OTP Failed", results.force_otp_failed),
+            ("Force-OTP Orphaned", results.force_otp_orphaned),
+            ("Revocation Incomplete", results.revocation_incomplete),
+            ("Password Rotation Failed", results.password_rotation_failed),
+            ("No Password To Rotate", results.no_password_users),
+            ("Unblocked Users", results.unblocked_users),
+            ("Failed Users", results.failed_users),
+        ):
+            if user_ids:
+                print(f"  {label}: {len(user_ids)}")
+                for user_id in user_ids:
+                    print(f"    - {user_id}")
 
         if results.errors:
             print("\nRecent Errors:")

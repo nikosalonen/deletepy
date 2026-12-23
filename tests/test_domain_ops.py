@@ -2,7 +2,10 @@
 
 from unittest.mock import patch
 
+import pytest
+
 from src.deletepy.operations.domain_ops import check_email_domains
+from tests.fake_auth0 import FakeAuth0, make_user
 
 
 class TestCheckEmailDomainsCaseInsensitivity:
@@ -52,3 +55,74 @@ class TestCheckEmailDomainsTotalChecked:
 
         assert result["total_checked"] == len(emails)
         assert len(result["errors"]) >= 1
+
+
+class TestCheckDomainsCommand:
+    def test_blocked_and_allowed_users_are_told_apart(self, cli):
+        cli.auth0 = FakeAuth0(
+            make_user("auth0|1", email="a@good.com"),
+            make_user("auth0|2", email="b@bad.com"),
+        )
+        cli.write("u.txt", "auth0|1", "auth0|2")
+
+        result = cli.run("check-domains", "u.txt", "--blocked", "bad.com")
+
+        assert result.exit_code == 0, result.output
+        assert "Allowed emails: 1" in result.stdout
+        assert "b@bad.com" in result.stdout
+
+    def test_every_domain_outside_the_allowed_list_is_blocked(self, cli):
+        cli.write("u.txt", "a@one.com", "b@two.com", "c@three.com")
+
+        result = cli.run(
+            "check-domains", "u.txt", "--allowed", "one.com", "--allowed", "two.com"
+        )
+
+        assert result.exit_code == 0, result.output
+        assert "Blocked emails: 1" in result.stdout
+        assert "c@three.com" in result.stdout
+
+    def test_email_lines_need_no_lookup(self, cli):
+        cli.write("u.txt", "a@bad.com")
+
+        result = cli.run("check-domains", "u.txt", "--blocked", "bad.com")
+
+        assert "a@bad.com" in result.stdout
+        assert cli.auth0.calls == []
+
+    def test_all_blocked_emails_are_listed(self, cli):
+        cli.write("u.txt", *(f"user{i}@bad.com" for i in range(15)))
+
+        result = cli.run("check-domains", "u.txt", "--blocked", "bad.com")
+
+        assert "user14@bad.com" in result.stdout
+
+    def test_a_domain_list_is_required(self, cli):
+        cli.write("u.txt", "a@bad.com")
+
+        result = cli.run("check-domains", "u.txt")
+
+        assert result.exit_code == 2
+        assert "--allowed" in result.output
+
+    @pytest.mark.parametrize("domain", ["not a domain", "jane@bad.com", "bad"])
+    def test_malformed_domain_is_refused(self, cli, domain):
+        cli.write("u.txt", "a@bad.com")
+
+        result = cli.run("check-domains", "u.txt", "--blocked", domain)
+
+        assert result.exit_code == 2
+
+    def test_users_that_could_not_be_looked_up_are_reported(self, cli):
+        cli.auth0 = FakeAuth0(make_user("auth0|1", email="a@good.com"))
+        cli.auth0.intercept = lambda method, path, _: (
+            500 if path.endswith("auth0|2") else None
+        )
+        cli.write("u.txt", "auth0|1", "auth0|2", "auth0|3", "not-an-id")
+
+        result = cli.run("check-domains", "u.txt", "--blocked", "bad.com")
+
+        assert result.exit_code == 1
+        assert "Allowed emails: 1" in result.stdout
+        for line in ("auth0|2", "auth0|3", "not-an-id"):
+            assert line in result.stdout

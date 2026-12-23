@@ -123,17 +123,13 @@ def _display_domain_check_results(
 
     if results["blocked"]:
         user_output("\nBlocked emails:", style="warning")
-        for item in results["blocked"][:10]:  # Show first 10
+        for item in results["blocked"]:
             user_output(f"  {item['email']} - {item['reason']}", style="info")
-        if len(results["blocked"]) > 10:
-            user_output(f"  ... and {len(results['blocked']) - 10} more")
 
     if results["errors"]:
         user_output("\nErrors:", style="error")
-        for item in results["errors"][:5]:  # Show first 5
+        for item in results["errors"]:
             user_output(f"  {item['email']} - {item['reason']}", style="info")
-        if len(results["errors"]) > 5:
-            user_output(f"  ... and {len(results['errors']) - 5} more")
 
 
 def validate_domain_format(domain: str) -> bool:

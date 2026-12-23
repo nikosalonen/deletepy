@@ -6,10 +6,10 @@ from src.deletepy.operations.preview_ops import (
     PreviewResult,
     _get_user_connection,
     _resolve_user_identifier,
-    _should_skip_user,
     preview_social_unlink_operations,
     preview_user_operations,
 )
+from tests.fake_auth0 import FakeAuth0, make_user
 
 
 class TestPreviewResult:
@@ -44,7 +44,7 @@ class TestPreviewResult:
         result.errors = [{"identifier": "error1", "error": "test"}]
 
         assert result.success_count == 1
-        assert result.skip_count == 5
+        assert result.skip_count == 4  # already blocked users are processed
 
 
 class TestPreviewUserOperations:
@@ -176,8 +176,10 @@ class TestPreviewUserOperations:
 
         result = preview_user_operations(user_ids, client, "block", show_details=False)
 
-        assert result.success_count == 0
-        assert len(result.blocked_users) == 1
+        # The real run revokes sessions and blocks the user again
+        assert result.success_count == 1
+        assert result.skip_count == 0
+        assert result.blocked_users == ["auth0|123456789"]
 
 
 class TestSocialUnlinkPreview:
@@ -191,6 +193,7 @@ class TestSocialUnlinkPreview:
         mock_search.return_value = (
             [{"user_id": "auth0|123", "email": "test@example.com"}],
             ["not_found_id"],
+            [],
         )
         mock_categorize.return_value = (
             [
@@ -226,7 +229,7 @@ class TestSocialUnlinkPreview:
         self, mock_console, mock_search, mock_categorize
     ):
         """Test social unlink preview when no users are found."""
-        mock_search.return_value = ([], ["social_id1", "social_id2"])
+        mock_search.return_value = ([], ["social_id1", "social_id2"], [])
         mock_categorize.return_value = ([], [], [])
 
         client = MagicMock()
@@ -307,19 +310,6 @@ class TestHelperFunctions:
         assert resolved is None
         assert len(result.not_found_users) == 1
 
-    def test_should_skip_user_block_operation(self):
-        """Test should skip user for block operation."""
-        user_details = {"blocked": True}
-        assert _should_skip_user(user_details, "block") is True
-
-        user_details = {"blocked": False}
-        assert _should_skip_user(user_details, "block") is False
-
-    def test_should_skip_user_delete_operation(self):
-        """Test should skip user for delete operation."""
-        user_details = {"blocked": True}
-        assert _should_skip_user(user_details, "delete") is False
-
     def test_get_user_connection(self):
         """Test getting user connection."""
         user_details = {
@@ -332,6 +322,37 @@ class TestHelperFunctions:
 
         user_details = {}
         assert _get_user_connection(user_details) == "unknown"
+
+
+class TestPreviewMatchesTheRealRun:
+    def test_blocked_user_is_processed_like_the_preview_says(self, cli):
+        cli.auth0 = FakeAuth0(make_user("auth0|1", blocked=True))
+        cli.write("u.txt", "auth0|1")
+
+        result = cli.run("users", "block", "u.txt", "--dry-run", answer="y\n")
+
+        assert result.exit_code == 0, result.output
+        shown = " ".join(result.stdout.split())  # the table title wraps
+        assert "Already blocked, will be processed again" in shown
+        assert cli.auth0.called("PATCH") == ["/api/v2/users/auth0|1"]
+
+    def test_user_without_an_email_can_be_previewed(self, cli):
+        cli.auth0 = FakeAuth0(make_user("auth0|1", email=None))
+        cli.write("u.txt", "auth0|1")
+
+        result = cli.run("users", "delete", "u.txt", "--dry-run", answer="n\n")
+
+        assert result.exit_code == 0, result.output
+        assert "auth0|1" in cli.auth0.users
+
+    def test_refused_token_stops_the_preview(self, cli):
+        cli.auth0.intercept = lambda *_: 401
+        cli.write("u.txt", *(f"auth0|{i}" for i in range(20)))
+
+        result = cli.run("users", "delete", "u.txt", "--dry-run")
+
+        assert result.exit_code == 1
+        assert len(cli.auth0.calls) == 2
 
 
 class TestIntegration:

@@ -7,6 +7,7 @@ that is shared across all operation modules.
 from dataclasses import dataclass
 from typing import Any
 
+from ..core.exceptions import CheckpointSaveError
 from ..models.checkpoint import (
     Checkpoint,
     CheckpointStatus,
@@ -57,6 +58,25 @@ class CheckpointResult:
     env: str
     auto_delete: bool
     is_resuming: bool
+
+
+def save_checkpoint_or_stop(
+    checkpoint_manager: CheckpointManager, checkpoint: Checkpoint
+) -> None:
+    """Save a checkpoint, and stop the run if that fails.
+
+    Going on without a saved checkpoint would leave no record of which users
+    were already changed.
+
+    Raises:
+        CheckpointSaveError: If the checkpoint could not be saved
+    """
+    if not checkpoint_manager.save_checkpoint(checkpoint):
+        raise CheckpointSaveError(
+            f"Could not save checkpoint {checkpoint.checkpoint_id}, so the run "
+            "was stopped. Check that .checkpoints is writable and the disk has "
+            "free space"
+        )
 
 
 def try_load_checkpoint(
@@ -151,6 +171,9 @@ def load_or_create_checkpoint(
 
     Returns:
         CheckpointResult containing checkpoint, manager, and configuration
+
+    Raises:
+        CheckpointSaveError: If the checkpoint cannot be saved
     """
     # Initialize checkpoint manager if not provided
     if checkpoint_manager is None:
@@ -187,8 +210,8 @@ def load_or_create_checkpoint(
             checkpoint_id=checkpoint.checkpoint_id,
         )
 
-    # Save initial checkpoint state
-    checkpoint_manager.save_checkpoint(checkpoint)
+    # Save initial checkpoint state before anything is changed
+    save_checkpoint_or_stop(checkpoint_manager, checkpoint)
 
     return CheckpointResult(
         checkpoint=checkpoint,
@@ -225,7 +248,7 @@ def handle_checkpoint_interruption(
         operation=operation_name,
     )
     print_info(
-        f"  deletepy resume {checkpoint.checkpoint_id}",
+        f"  deletepy checkpoint resume {checkpoint.checkpoint_id}",
         operation=operation_name,
         checkpoint_id=checkpoint.checkpoint_id,
     )
@@ -299,4 +322,4 @@ def update_checkpoint_batch(
         processed_items=processed_items,
         results_update=results_update,
     )
-    checkpoint_manager.save_checkpoint(checkpoint)
+    save_checkpoint_or_stop(checkpoint_manager, checkpoint)

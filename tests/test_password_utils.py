@@ -5,6 +5,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from src.deletepy.core.exceptions import UserLookupError
 from src.deletepy.utils.password_utils import (
     generate_secure_password,
     get_user_database_connection,
@@ -180,9 +181,9 @@ class TestGetUserDatabaseConnection:
             error_message="Internal Server Error",
         )
 
-        connection = get_user_database_connection("auth0|123", mock_client)
-
-        assert connection is None
+        # None would mean "this user has no password"
+        with pytest.raises(UserLookupError):
+            get_user_database_connection("auth0|123", mock_client)
 
     def test_api_request_failure_not_found(self, mock_client, mock_secure_url_encode):
         """Test handling of 404 API response."""
@@ -192,9 +193,9 @@ class TestGetUserDatabaseConnection:
             error_message="User not found",
         )
 
-        connection = get_user_database_connection("auth0|123", mock_client)
-
-        assert connection is None
+        # None would mean "this user has no password"
+        with pytest.raises(UserLookupError):
+            get_user_database_connection("auth0|123", mock_client)
 
     def test_missing_connection_field(self, mock_client, mock_secure_url_encode):
         """Test identity without connection field."""

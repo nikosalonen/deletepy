@@ -1,10 +1,76 @@
+import logging
 import signal
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+import requests
+from click.testing import CliRunner
 
 from src.deletepy.core.auth0_client import Auth0Client
 from src.deletepy.utils import display_utils
+from tests.fake_auth0 import BASE_URL, FakeAuth0
+
+
+@pytest.fixture(autouse=True)
+def no_real_network(monkeypatch):
+    """Fail any test that would reach a real tenant.
+
+    A developer's .env holds real credentials, so a missing mock must not turn
+    into a real delete.
+    """
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("A test tried to make a real network call")
+
+    monkeypatch.setattr(requests.sessions.Session, "request", refuse)
+
+
+@pytest.fixture
+def cli(monkeypatch, tmp_path):
+    """Run the real CLI in an empty folder against an in-memory tenant.
+
+    Set ``cli.auth0`` to a FakeAuth0 with users, write input files with
+    ``cli.write`` and call ``cli.run("users", "delete", "u.txt")``.
+    """
+    from deletepy.cli.main import cli as command
+    from deletepy.utils import csv_utils
+
+    # Importing the package twice (deletepy and src.deletepy) loads logging.yaml,
+    # which prints INFO lines the installed tool hides. Undo that here, so tests
+    # see the same output as a user without -v.
+    for name in ("operations", "utils", "utils.checkpoint_manager"):
+        child = logging.getLogger(f"deletepy.{name}")
+        monkeypatch.setattr(child, "level", logging.NOTSET)
+        monkeypatch.setattr(child, "handlers", [])
+        monkeypatch.setattr(child, "propagate", True)
+    logging.getLogger("deletepy").manager._clear_cache()
+
+    monkeypatch.chdir(tmp_path)
+    state = SimpleNamespace(auth0=FakeAuth0(), path=tmp_path, tokens=[])
+
+    def new_token(env):
+        state.tokens.append(env)
+        return f"token-{len(state.tokens)}"
+
+    def run(*args, answer=None):
+        return CliRunner().invoke(command, list(args), input=answer)
+
+    def write(name, *lines):
+        (tmp_path / name).write_text("".join(f"{line}\n" for line in lines))
+
+    monkeypatch.setattr("deletepy.cli.commands.get_access_token", new_token)
+    monkeypatch.setattr("deletepy.cli.commands.get_base_url", lambda env: BASE_URL)
+    csv_utils._client_for_env.cache_clear()  # it would keep an earlier test's token
+    monkeypatch.setattr("deletepy.utils.csv_utils.get_access_token", new_token)
+    monkeypatch.setattr("deletepy.utils.csv_utils.get_base_url", lambda env: BASE_URL)
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+    monkeypatch.setattr(
+        "requests.request", lambda **kwargs: state.auth0.request(**kwargs)
+    )
+    state.run = run
+    state.write = write
+    return state
 
 
 @pytest.fixture(autouse=True)

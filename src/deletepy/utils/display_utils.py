@@ -346,6 +346,17 @@ _PRODUCTION_OPERATIONS: dict[str, tuple[str, str, tuple[str, ...]]] = {
             "Users can still log in again.",
         ),
     ),
+    "rotate-password": (
+        "rotate",
+        "Set a new random password for {users}",
+        (
+            "Their current passwords stop working. This cannot be undone.",
+            "The new passwords are not shown or saved, so users must reset "
+            "their password to log in again.",
+            "Sessions and grants are not revoked. Users without a database "
+            "account are skipped.",
+        ),
+    ),
 }
 
 
@@ -470,7 +481,7 @@ def confirm_production_operation(
     *,
     tenant: str | None = None,
 ) -> bool:
-    """Confirm a batch user operation (block, delete, revoke-grants-only) in prod.
+    """Confirm a batch user operation, such as block or delete, in prod.
 
     Args:
         operation: The operation to be performed

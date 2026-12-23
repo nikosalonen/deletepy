@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 import pytest
 
+from src.deletepy.core.exceptions import FileOperationError
 from src.deletepy.utils.file_utils import read_user_ids, read_user_ids_generator
 
 
@@ -58,15 +59,13 @@ def test_read_user_ids_generator():
 
 
 def test_read_user_ids_file_not_found():
-    # The function handles file not found gracefully and returns empty list
-    result = read_user_ids("nonexistent_file.txt")
-    assert result == []
+    with pytest.raises(FileOperationError, match="File not found"):
+        read_user_ids("nonexistent_file.txt")
 
 
 def test_read_user_ids_generator_file_not_found():
-    # The generator function handles file not found gracefully and returns empty generator
-    result = list(read_user_ids_generator("nonexistent_file.txt"))
-    assert result == []
+    with pytest.raises(FileOperationError, match="File not found"):
+        list(read_user_ids_generator("nonexistent_file.txt"))
 
 
 @pytest.fixture

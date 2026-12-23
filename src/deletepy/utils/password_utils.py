@@ -2,10 +2,10 @@
 
 import secrets
 import string
-from typing import Any
 
 from ..core.auth0_client import Auth0Client
-from ..utils.output import print_error, print_warning
+from ..core.exceptions import UserLookupError
+from ..utils.output import print_warning
 
 
 def generate_secure_password(length: int = 16) -> str:
@@ -59,23 +59,24 @@ def get_user_database_connection(user_id: str, client: Auth0Client) -> str | Non
         client: Auth0 API client
 
     Returns:
-        Optional[str]: Database connection name if found, None otherwise
+        Optional[str]: Database connection name, or None if the user has no
+        database account and so no password
+
+    Raises:
+        UserLookupError: If the user could not be looked up or does not exist
     """
     from .url_utils import secure_url_encode
 
     encoded_id = secure_url_encode(user_id, "user ID")
     result = client.get_user(encoded_id)
 
-    if not result.success:
-        print_error(
-            f"Failed to fetch user details for {user_id}: {result.error_message}",
-            user_id=user_id,
-            operation="get_user_database_connection",
+    if not result.success or not isinstance(result.data, dict):
+        raise UserLookupError(
+            f"Could not look up user {user_id}",
+            result.error_message or "Auth0 returned no user data",
         )
-        return None
 
-    user_data: dict[str, Any] = result.data if isinstance(result.data, dict) else {}
-    identities = user_data.get("identities", [])
+    identities = result.data.get("identities", [])
 
     # Look for auth0 (database) connection
     for identity in identities:

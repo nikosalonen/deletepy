@@ -2,10 +2,15 @@
 
 import os
 from dataclasses import dataclass
+from enum import Enum
 from typing import Any, cast
 
 from ..core.auth0_client import Auth0Client
-from ..core.exceptions import FileOperationError
+from ..core.exceptions import (
+    AuthenticationError,
+    FileOperationError,
+    UserLookupError,
+)
 from ..models.checkpoint import (
     Checkpoint,
     CheckpointStatus,
@@ -16,6 +21,7 @@ from ..utils.checkpoint_manager import CheckpointManager
 from ..utils.checkpoint_utils import (
     CheckpointConfig,
     load_or_create_checkpoint,
+    save_checkpoint_or_stop,
 )
 from ..utils.checkpoint_utils import (
     handle_checkpoint_error as _checkpoint_error_handler,
@@ -30,9 +36,18 @@ from ..utils.display_utils import (
     shutdown_requested,
 )
 from ..utils.file_utils import safe_file_write
+from ..utils.logging_utils import user_output
 from ..utils.output import print_error, print_info, print_success, print_warning
 from ..utils.url_utils import secure_url_encode
 from ..utils.validators import SecurityValidator
+
+
+class PasswordRotation(Enum):
+    """Outcome of a password rotation."""
+
+    ROTATED = "rotated"
+    NO_PASSWORD = "no_password"  # social or enterprise user, nothing to rotate
+    FAILED = "failed"
 
 
 @dataclass(frozen=True)
@@ -58,6 +73,18 @@ class UserOperationOptions:
     rotate_password: bool = False
     force_otp: bool = False
 
+
+# Result lists that each batch adds to the checkpoint
+_RESULT_LISTS = (
+    "not_found_users",
+    "invalid_user_ids",
+    "force_otp_failed",
+    "force_otp_orphaned",
+    "password_rotation_failed",
+    "no_password_users",
+    "revocation_incomplete",
+    "failed_users",
+)
 
 # Sessions are listed 100 per page. This only stops a cursor that never ends.
 _MAX_SESSION_PAGES = 1000
@@ -108,38 +135,38 @@ def block_user(
     Args:
         user_id: Auth0 user ID
         client: Auth0 API client
-        rotate_password: If True, rotate user's password before blocking
+        rotate_password: If True, also rotate the user's password
 
     Returns:
         bool: True if the user was blocked and all sessions and grants were
         revoked, False otherwise
     """
-    blocked, revocation_complete = _block_user_steps(user_id, client, rotate_password)
+    if rotate_password:
+        rotate_user_password(user_id, client)
+    blocked, revocation_complete = _block_user_steps(user_id, client)
     return blocked and revocation_complete
 
 
-def _block_user_steps(
-    user_id: str, client: Auth0Client, rotate_password: bool
-) -> tuple[bool, bool]:
-    """Revoke sessions and grants, optionally rotate the password, then block.
+def _block_user_steps(user_id: str, client: Auth0Client) -> tuple[bool, bool]:
+    """Block the user, then revoke sessions and grants.
 
-    A failed revocation does not stop the block. The caller gets both results
-    so it can report "blocked, but revocation incomplete" on its own.
+    The block comes first. Otherwise someone who knows the password can log in
+    again between the two steps and keep the new session. A failed block does
+    not stop the revocation. The caller gets both results so it can report
+    "blocked, but revocation incomplete" on its own.
 
     Returns:
         tuple[bool, bool]: (blocked, revocation_complete)
     """
     print_info(f"Blocking user: {user_id}", user_id=user_id, operation="block_user")
 
+    encoded_id = secure_url_encode(user_id, "user ID")
+    result = client.block_user(encoded_id)
+
     sessions_ok = revoke_user_sessions(user_id, client)
     grants_ok = revoke_user_grants(user_id, client)
     revocation_complete = sessions_ok and grants_ok
 
-    if rotate_password:
-        rotate_user_password(user_id, client)
-
-    encoded_id = secure_url_encode(user_id, "user ID")
-    result = client.block_user(encoded_id)
     if not result.success:
         print_error(
             f"Error blocking user {user_id}: {result.error_message}",
@@ -226,11 +253,13 @@ def get_user_id_from_email(
 
     Returns:
         Optional[List[str]]: List of user IDs matching the email and connection filter
+
+    Raises:
+        UserLookupError: If the lookup failed, so it is unknown whether the
+            user exists
     """
     # Fetch users by email
     users = _fetch_users_by_email(email, client)
-    if users is None:
-        return None
 
     # Handle empty list consistently - return None when no users found
     if not users:
@@ -242,17 +271,39 @@ def get_user_id_from_email(
     return user_ids if user_ids else None
 
 
-def _fetch_users_by_email(
-    email: str, client: Auth0Client
-) -> list[dict[str, Any]] | None:
-    """Fetch users from Auth0 API by email address.
+def _fetch_users_by_email(email: str, client: Auth0Client) -> list[dict[str, Any]]:
+    """Fetch users from Auth0 by email address, in any mix of cases.
+
+    Auth0's search is case-sensitive. Database users have their email stored
+    in lower case, while some social and enterprise connections keep the
+    original case, so both forms are searched.
 
     Args:
         email: Email address to search for
         client: Auth0 API client
 
     Returns:
-        Optional[List[Dict[str, Any]]]: List of user objects or None if request failed
+        List[Dict[str, Any]]: User objects, each user once
+
+    Raises:
+        UserLookupError: If a request failed
+    """
+    users = _request_users_by_email(email, client)
+    if email != email.lower():
+        known_ids = {user.get("user_id") for user in users}
+        users += [
+            user
+            for user in _request_users_by_email(email.lower(), client)
+            if user.get("user_id") not in known_ids
+        ]
+    return users
+
+
+def _request_users_by_email(email: str, client: Auth0Client) -> list[dict[str, Any]]:
+    """Fetch the users whose email is exactly this one.
+
+    Raises:
+        UserLookupError: If the request failed
     """
     from ..utils.logging_utils import get_logger
 
@@ -268,7 +319,7 @@ def _fetch_users_by_email(
                 "error_type": "request_failed",
             },
         )
-        return None
+        raise UserLookupError(f"Could not look up {email}", result.error_message)
 
     data = result.data
     if not isinstance(data, list):
@@ -280,7 +331,7 @@ def _fetch_users_by_email(
                 "response_type": str(type(data)),
             },
         )
-        return []
+        raise UserLookupError(f"Could not look up {email}", "unreadable response")
 
     user_count = len(data)
     log_extra = {
@@ -353,7 +404,7 @@ def _user_matches_connection(user: dict[str, Any], connection: str, email: str) 
 
 def get_users_by_email(
     email: str, client: Auth0Client, connection: str | None = None
-) -> list[dict[str, Any]] | None:
+) -> list[dict[str, Any]]:
     """Fetch full user data from Auth0 using email address.
 
     This function returns the complete user objects, not just user IDs.
@@ -365,17 +416,14 @@ def get_users_by_email(
         connection: Optional connection filter (e.g., "google-oauth2", "auth0")
 
     Returns:
-        Optional[List[Dict[str, Any]]]: List of user objects matching the email
-        and connection filter, or None if request failed
+        List[Dict[str, Any]]: List of user objects matching the email and
+        connection filter
+
+    Raises:
+        UserLookupError: If the lookup failed
     """
     # Fetch users by email
     users = _fetch_users_by_email(email, client)
-    if users is None:
-        return None
-
-    # Handle empty list
-    if not users:
-        return []
 
     # Apply connection filter if specified
     if connection:
@@ -395,20 +443,14 @@ def get_user_email(user_id: str, client: Auth0Client) -> str | None:
         client: Auth0 API client
 
     Returns:
-        Optional[str]: User's email address if found, None otherwise
+        Optional[str]: User's email address, or None if the user does not
+        exist or has no email
+
+    Raises:
+        UserLookupError: If the lookup failed
     """
-    encoded_id = secure_url_encode(user_id, "user ID")
-    result = client.get_user(encoded_id)
-    if result.success and result.data and isinstance(result.data, dict):
-        return result.data.get("email")
-    if not result.success:
-        print_error(
-            f"Error fetching email for user {user_id}: {result.error_message}",
-            user_id=user_id,
-            error=result.error_message or "",
-            operation="get_user_email",
-        )
-    return None
+    user = get_user_details(user_id, client)
+    return user.get("email") if user else None
 
 
 def get_user_details(user_id: str, client: Auth0Client) -> dict[str, Any] | None:
@@ -419,19 +461,23 @@ def get_user_details(user_id: str, client: Auth0Client) -> dict[str, Any] | None
         client: Auth0 API client
 
     Returns:
-        Optional[Dict[str, Any]]: User details if found, None otherwise
+        Optional[Dict[str, Any]]: User details, or None if the user does not
+        exist (HTTP 404)
+
+    Raises:
+        UserLookupError: If the lookup failed, or the response has no user in
+            it. It is then unknown whether the user exists.
     """
     encoded_id = secure_url_encode(user_id, "user ID")
     result = client.get_user(encoded_id)
     if result.success and result.data and isinstance(result.data, dict):
         return result.data
-    if not result.success:
-        print_error(
-            f"Error fetching details for user {user_id}: {result.error_message}",
-            user_id=user_id,
-            operation="get_user_details",
-        )
-    return None
+    if result.status_code == 404:
+        return None
+    raise UserLookupError(
+        f"Could not look up user {user_id}",
+        result.error_message or "Auth0 returned no user data",
+    )
 
 
 def revoke_user_sessions(user_id: str, client: Auth0Client) -> bool:
@@ -588,22 +634,31 @@ def rotate_user_password(user_id: str, client: Auth0Client) -> bool:
         client: Auth0 API client
 
     Returns:
-        bool: True if successful, False otherwise
+        bool: True if the password was changed, False otherwise
     """
+    return _rotate_password(user_id, client) is PasswordRotation.ROTATED
+
+
+def _rotate_password(user_id: str, client: Auth0Client) -> PasswordRotation:
+    """Set a new random password, and tell a failure from a user without one."""
     from ..utils.password_utils import (
         generate_secure_password,
         get_user_database_connection,
     )
 
     # Auto-detect user's database connection
-    connection = get_user_database_connection(user_id, client)
+    try:
+        connection = get_user_database_connection(user_id, client)
+    except UserLookupError as e:
+        print_error(str(e), user_id=user_id, operation="rotate_user_password")
+        return PasswordRotation.FAILED
     if connection is None:
-        print_warning(
+        print_info(
             f"Skipping password rotation for {user_id} (no database connection)",
             user_id=user_id,
             operation="rotate_user_password",
         )
-        return False
+        return PasswordRotation.NO_PASSWORD
 
     print_info(
         f"Rotating password for user: {user_id}",
@@ -624,7 +679,7 @@ def rotate_user_password(user_id: str, client: Auth0Client) -> bool:
             user_id=user_id,
             operation="rotate_user_password",
         )
-        return True
+        return PasswordRotation.ROTATED
     else:
         print_error(
             f"Error rotating password for user {user_id}: {result.error_message}",
@@ -632,7 +687,7 @@ def rotate_user_password(user_id: str, client: Auth0Client) -> bool:
             error=result.error_message or "",
             operation="rotate_user_password",
         )
-        return False
+        return PasswordRotation.FAILED
 
 
 def unlink_user_identity(
@@ -686,7 +741,8 @@ def batch_user_operations_with_checkpoints(
     Args:
         user_ids: List of user IDs/emails to process
         client: Auth0 API client
-        operation: Operation to perform ('delete', 'block', 'revoke-grants-only')
+        operation: Operation to perform ('delete', 'block', 'revoke-grants-only',
+            'rotate-password')
         env: Environment (dev/prod)
         resume_checkpoint_id: Optional checkpoint ID to resume from
         checkpoint_manager: Optional checkpoint manager instance
@@ -701,6 +757,7 @@ def batch_user_operations_with_checkpoints(
         "delete": OperationType.BATCH_DELETE,
         "block": OperationType.BATCH_BLOCK,
         "revoke-grants-only": OperationType.BATCH_REVOKE_GRANTS,
+        "rotate-password": OperationType.BATCH_ROTATE_PASSWORD,
     }
 
     if operation not in operation_type_map:
@@ -836,6 +893,7 @@ def _get_operation_display_name(operation: str) -> str:
         "delete": "Deleting users",
         "block": "Blocking users",
         "revoke-grants-only": "Revoking grants and sessions",
+        "rotate-password": "Rotating passwords",
     }.get(operation, "Processing users")
 
 
@@ -845,15 +903,7 @@ def _initialize_batch_processing_state() -> dict[str, Any]:
     Returns:
         dict: Initialized tracking state
     """
-    return {
-        "multiple_users": {},
-        "not_found_users": [],
-        "invalid_user_ids": [],
-        "force_otp_failed": [],
-        "force_otp_orphaned": [],
-        "revocation_incomplete": [],
-        "failed_users": [],
-    }
+    return {"multiple_users": {}, **{key: [] for key in _RESULT_LISTS}}
 
 
 def _process_batch_loop(
@@ -940,30 +990,18 @@ def _process_and_update_batch(
     batch_results = _process_user_batch(batch_user_ids, client, operation, options)
 
     # Update tracking lists
-    tracking_state["multiple_users"].update(batch_results.get("multiple_users", {}))
-    tracking_state["not_found_users"].extend(batch_results.get("not_found_users", []))
-    tracking_state["invalid_user_ids"].extend(batch_results.get("invalid_user_ids", []))
-    tracking_state["force_otp_failed"].extend(batch_results.get("force_otp_failed", []))
-    tracking_state["force_otp_orphaned"].extend(
-        batch_results.get("force_otp_orphaned", [])
-    )
-    tracking_state["revocation_incomplete"].extend(
-        batch_results.get("revocation_incomplete", [])
-    )
-    tracking_state["failed_users"].extend(batch_results.get("failed_users", []))
+    tracking_state["multiple_users"].update(batch_results["multiple_users"])
+    for key in _RESULT_LISTS:
+        tracking_state[key].extend(batch_results[key])
 
     # Update checkpoint progress
-    results_update = {
-        "processed_count": batch_results.get("processed_count", 0),
-        "skipped_count": batch_results.get("skipped_count", 0),
-        "multiple_users": batch_results.get("multiple_users", {}),
-        "not_found_users": batch_results.get("not_found_users", []),
-        "invalid_user_ids": batch_results.get("invalid_user_ids", []),
-        "force_otp_failed": batch_results.get("force_otp_failed", []),
-        "force_otp_orphaned": batch_results.get("force_otp_orphaned", []),
-        "revocation_incomplete": batch_results.get("revocation_incomplete", []),
-        "failed_users": batch_results.get("failed_users", []),
-    }
+    count_and_list_keys = (
+        "processed_count",
+        "skipped_count",
+        "multiple_users",
+        *_RESULT_LISTS,
+    )
+    results_update = {key: batch_results[key] for key in count_and_list_keys}
 
     # Only the users actually reached: a shutdown can stop the batch early,
     # and the rest must stay in remaining_items for resume.
@@ -974,7 +1012,11 @@ def _process_and_update_batch(
     )
 
     # Save checkpoint after each batch
-    checkpoint_manager.save_checkpoint(checkpoint)
+    save_checkpoint_or_stop(checkpoint_manager, checkpoint)
+
+    # Raised after the save, so a resume starts from the user that failed
+    if batch_results.get("stopped_by"):
+        raise batch_results["stopped_by"]
 
 
 def _finalize_batch_processing(
@@ -1005,6 +1047,7 @@ def _finalize_batch_processing(
         operation,
         checkpoint.checkpoint_id,
         revocation_incomplete=results.revocation_incomplete,
+        password_rotation_failed=results.password_rotation_failed,
     )
     _print_user_operation_summary(
         results.processed_count,
@@ -1015,6 +1058,11 @@ def _finalize_batch_processing(
         client,
         results.force_otp_failed,
         results.force_otp_orphaned,
+    )
+    _print_id_list(
+        "Password not rotated",
+        results.no_password_users,
+        "these users have no database account, so they have no password",
     )
 
     # Mark checkpoint as completed
@@ -1031,6 +1079,7 @@ def _report_failed_users(
     operation: str,
     checkpoint_id: str,
     revocation_incomplete: list[str] | None = None,
+    password_rotation_failed: list[str] | None = None,
 ) -> None:
     """List users who need another run and write them to a retry file.
 
@@ -1046,9 +1095,14 @@ def _report_failed_users(
         checkpoint_id: Checkpoint ID, used to give the retry file a unique name
         revocation_incomplete: Users who were blocked, but whose sessions or
             grants were not all revoked
+        password_rotation_failed: Users who still have their old password
     """
     revocation_incomplete = revocation_incomplete or []
-    retry_ids = failed_users + revocation_incomplete
+    password_rotation_failed = password_rotation_failed or []
+    # A user can have several problems, but needs only one retry
+    retry_ids = [
+        *dict.fromkeys(failed_users + revocation_incomplete + password_rotation_failed)
+    ]
     if not retry_ids:
         return
 
@@ -1062,6 +1116,12 @@ def _report_failed_users(
             f"\nBlocked, but revocation incomplete ({len(revocation_incomplete)}): "
             "these users are blocked, but some sessions or grants were not revoked:",
             revocation_incomplete,
+        )
+    if password_rotation_failed:
+        _print_user_ids(
+            f"\nPassword rotation failed ({len(password_rotation_failed)}): "
+            "these users still have their old password:",
+            password_rotation_failed,
         )
 
     _write_retry_file(retry_ids, operation, checkpoint_id)
@@ -1087,12 +1147,10 @@ def _write_retry_file(user_ids: list[str], operation: str, checkpoint_id: str) -
 
 
 def _print_user_ids(header: str, user_ids: list[str]) -> None:
-    """Print a warning header followed by one highlighted user ID per line."""
-    from ..utils.display_utils import RESET, YELLOW
-
+    """Print a warning header followed by one user ID per line."""
     print_warning(header)
     for user_id in user_ids:
-        print_warning(f"  {YELLOW}{user_id}{RESET}")
+        print_warning(f"  {user_id}")
 
 
 def _process_users_in_batch(
@@ -1118,8 +1176,14 @@ def _process_users_in_batch(
         for user_id in user_ids:
             if shutdown_requested():
                 break
+            try:
+                _process_single_user(user_id, client, operation, results, options)
+            except Exception as e:
+                # Not a problem with this user alone, such as a refused access
+                # token. Stop, and leave this user for the resume.
+                results["stopped_by"] = e
+                break
             results["handled_items"].append(user_id)
-            _process_single_user(user_id, client, operation, results, options)
             advance()
 
     return results
@@ -1137,7 +1201,14 @@ def _process_single_user(
     if not user_id:
         return
 
-    resolved_user_id = _resolve_user_identifier_for_batch(user_id, client, results)
+    try:
+        resolved_user_id = _resolve_user_identifier_for_batch(user_id, client, results)
+    except UserLookupError as e:
+        # Unknown whether the user exists, so this is not "not found"
+        print_error(str(e), user_id=user_id, operation=operation)
+        results["skipped_count"] += 1
+        results["failed_users"].append(user_id)
+        return
     if resolved_user_id is None:
         results["skipped_count"] += 1
         return
@@ -1153,7 +1224,13 @@ def _process_single_user(
         results["skipped_count"] += 1
         return
 
-    if success:
+    has_no_password = (
+        operation == "rotate-password"
+        and resolved_user_id in results["no_password_users"]
+    )
+    if has_no_password:
+        results["skipped_count"] += 1
+    elif success:
         results["processed_count"] += 1
     else:
         results["skipped_count"] += 1
@@ -1183,13 +1260,8 @@ def _process_user_batch(
         "processed_count": 0,
         "skipped_count": 0,
         "multiple_users": {},
-        "not_found_users": [],
-        "invalid_user_ids": [],
-        "force_otp_failed": [],
-        "force_otp_orphaned": [],
-        "revocation_incomplete": [],
-        "failed_users": [],
         "handled_items": [],
+        **{key: [] for key in _RESULT_LISTS},
     }
 
     # Process users using the extracted helper function
@@ -1240,22 +1312,36 @@ def _resolve_user_identifier_for_batch(
 
 
 def _block_and_record(
-    user_id: str,
-    client: Auth0Client,
-    options: UserOperationOptions,
-    results: dict[str, Any] | None,
+    user_id: str, client: Auth0Client, results: dict[str, Any]
 ) -> bool:
     """Block a user. Record users who were blocked but not fully revoked.
 
     Returns:
         bool: True if the block call succeeded
     """
-    blocked, revocation_complete = _block_user_steps(
-        user_id, client, options.rotate_password
-    )
-    if blocked and not revocation_complete and results is not None:
+    blocked, revocation_complete = _block_user_steps(user_id, client)
+    if blocked and not revocation_complete:
         results.setdefault("revocation_incomplete", []).append(user_id)
     return blocked
+
+
+def _run_primary_operation(
+    operation: str, user_id: str, client: Auth0Client, results: dict[str, Any]
+) -> bool:
+    """Block, delete or revoke one user.
+
+    Returns:
+        bool: True if the operation succeeded, False otherwise
+    """
+    if operation == "block":
+        return _block_and_record(user_id, client, results)
+    if operation == "delete":
+        return delete_user(user_id, client)
+    if operation == "revoke-grants-only":
+        sessions_ok = revoke_user_sessions(user_id, client)
+        grants_ok = revoke_user_grants(user_id, client)
+        return sessions_ok and grants_ok
+    return False
 
 
 def _execute_user_operation(
@@ -1273,12 +1359,14 @@ def _execute_user_operation(
         client: Auth0 API client
         options: Operation modifiers (rotate_password, force_otp)
         results: Optional results dict for the summary. Gets force_otp outcomes
-            ("force_otp_failed", "force_otp_orphaned") and partly revoked blocks
-            ("revocation_incomplete"), so they are not only logged per user.
+            ("force_otp_failed", "force_otp_orphaned"), password outcomes
+            ("password_rotation_failed", "no_password_users") and partly revoked
+            blocks ("revocation_incomplete"), so they are not only logged per user.
 
     Returns:
         bool: True if the primary operation succeeded, False otherwise
     """
+    results = {} if results is None else results
     # Best-effort step-up flag: applied alongside the primary operation but it
     # does not gate that operation's success. Written first so a user cannot
     # re-authenticate without step-up between a revoke and the flag landing;
@@ -1290,67 +1378,68 @@ def _execute_user_operation(
         force_otp_ok = set_requires_additional_verification(user_id, client)
         force_otp_applied = force_otp_ok
 
-    if operation == "block":
-        primary_ok = _block_and_record(user_id, client, options, results)
-    elif operation == "delete":
-        primary_ok = delete_user(user_id, client)
-    elif operation == "revoke-grants-only":
-        sessions_ok = revoke_user_sessions(user_id, client)
-        grants_ok = revoke_user_grants(user_id, client)
-        if options.rotate_password:
-            rotate_user_password(user_id, client)
-        primary_ok = sessions_ok and grants_ok
+    # Before the revocation, so an old password can't open a new session
+    rotation = None
+    if operation == "rotate-password" or (
+        options.rotate_password and operation != "delete"
+    ):
+        rotation = _rotate_password(user_id, client)
+
+    if operation == "rotate-password":
+        primary_ok = rotation is not PasswordRotation.FAILED
     else:
-        primary_ok = False
+        primary_ok = _run_primary_operation(operation, user_id, client, results)
+
+    if rotation is PasswordRotation.NO_PASSWORD:
+        results.setdefault("no_password_users", []).append(user_id)
+    elif rotation is PasswordRotation.FAILED and primary_ok:
+        results.setdefault("password_rotation_failed", []).append(user_id)
 
     # Both force_otp quadrants that leave the operator with something to act on
     # are recorded. The fourth (primary failed, flag also failed) mutates
     # nothing, so the caller's failed_users entry is the whole story.
-    if results is not None:
-        if primary_ok and not force_otp_ok:
-            results.setdefault("force_otp_failed", []).append(user_id)
-        elif force_otp_applied and not primary_ok:
-            results.setdefault("force_otp_orphaned", []).append(user_id)
+    if primary_ok and not force_otp_ok:
+        results.setdefault("force_otp_failed", []).append(user_id)
+    elif force_otp_applied and not primary_ok:
+        results.setdefault("force_otp_orphaned", []).append(user_id)
 
     return primary_ok
 
 
 def _display_multiple_users_details(
-    multiple_users: dict[str, list[str]],
-    client: Auth0Client,
-    fetch_details: bool = True,
+    multiple_users: dict[str, list[str]], client: Auth0Client
 ) -> None:
-    """Display details for multiple users found for each email.
+    """List the accounts found for each email that has more than one.
 
     Args:
         multiple_users: Dict of emails with multiple users
-        client: Auth0 API client
-        fetch_details: Whether to fetch user details via API calls
+        client: Auth0 API client, used to look up each account's connection
     """
-    from ..utils.display_utils import CYAN, RESET
-
     if not multiple_users:
         return
 
-    print_info(f"\nFound {len(multiple_users)} emails with multiple users:")
+    user_output(
+        f"\nEmails with several accounts, skipped ({len(multiple_users)}). "
+        "Use the user ID instead:",
+        style="warning",
+    )
     for email, user_ids in multiple_users.items():
-        print_info(f"\n  {CYAN}{email}{RESET}:")
+        user_output(f"  {email}:")
         for uid in user_ids:
-            if fetch_details:
-                user_details = get_user_details(uid, client)
-                if (
-                    user_details
-                    and user_details.get("identities")
-                    and len(user_details["identities"]) > 0
-                ):
-                    connection = user_details["identities"][0].get(
-                        "connection", "unknown"
-                    )
-                    print_info(f"    - {uid} (Connection: {connection})")
-                else:
-                    print_info(f"    - {uid} (Connection: unknown)")
-            else:
-                print_info(f"    - {uid}")
+            user_output(f"    - {uid} (Connection: {_connection_of(uid, client)})")
+
+
+def _connection_of(user_id: str, client: Auth0Client) -> str:
+    """Name of the user's main connection, or "unknown" if it can't be read."""
+    try:
+        user = get_user_details(user_id, client)
+    except (UserLookupError, AuthenticationError):
+        # Only decorates the summary. The run itself is already done.
+        return "unknown"
+    identities = user.get("identities") if user else None
+    if not identities:
+        return "unknown"
+    return str(identities[0].get("connection", "unknown"))
 
 
 def _print_user_operation_summary(
@@ -1378,39 +1467,32 @@ def _print_user_operation_summary(
             WAS set but whose primary operation then failed, leaving the flag
             on a user that was otherwise not acted on
     """
-    from ..utils.display_utils import CYAN, RESET, YELLOW
+    user_output("\nOperation Summary:", style="header")
+    user_output(f"Total users processed: {processed_count}")
+    user_output(f"Total users skipped: {skipped_count}")
 
-    print_info("\nOperation Summary:")
-    print_info(f"Total users processed: {processed_count}")
-    print_info(f"Total users skipped: {skipped_count}")
+    _print_id_list("Not found users", not_found_users)
+    _print_id_list("Invalid user IDs", invalid_user_ids)
+    _print_id_list(
+        "Force-OTP failures",
+        force_otp_failed or [],
+        "primary operation succeeded but requiresAdditionalVerification "
+        "could NOT be set for these users",
+    )
+    _print_id_list(
+        "Force-OTP orphaned",
+        force_otp_orphaned or [],
+        "requiresAdditionalVerification WAS set but the primary operation "
+        "then failed, so these users are flagged but NOT acted on",
+    )
+    _display_multiple_users_details(multiple_users, client)
 
-    if not_found_users:
-        print_info(f"\nNot found users ({len(not_found_users)}):")
-        for email in not_found_users:
-            print_info(f"  {CYAN}{email}{RESET}")
 
-    if invalid_user_ids:
-        print_info(f"\nInvalid user IDs ({len(invalid_user_ids)}):")
-        for user_id in invalid_user_ids:
-            print_info(f"  {CYAN}{user_id}{RESET}")
-
-    if force_otp_failed:
-        print_warning(
-            f"\nForce-OTP failures ({len(force_otp_failed)}): "
-            "primary operation succeeded but requiresAdditionalVerification "
-            "could NOT be set for these users:"
-        )
-        for user_id in force_otp_failed:
-            print_warning(f"  {YELLOW}{user_id}{RESET}")
-
-    if force_otp_orphaned:
-        print_warning(
-            f"\nForce-OTP orphaned ({len(force_otp_orphaned)}): "
-            "requiresAdditionalVerification WAS set but the primary operation "
-            "then failed, so these users are flagged but NOT acted on:"
-        )
-        for user_id in force_otp_orphaned:
-            print_warning(f"  {YELLOW}{user_id}{RESET}")
-
-    # Display multiple users using the extracted helper function
-    _display_multiple_users_details(multiple_users, client, fetch_details=True)
+def _print_id_list(title: str, ids: list[str], explanation: str = "") -> None:
+    """Print a titled list of IDs or emails. Prints nothing for an empty list."""
+    if not ids:
+        return
+    explanation = f" {explanation}:" if explanation else ""
+    user_output(f"\n{title} ({len(ids)}):{explanation}", style="warning")
+    for item in ids:
+        user_output(f"  {item}")

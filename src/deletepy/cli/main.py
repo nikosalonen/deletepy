@@ -91,14 +91,47 @@ def check_unblocked(input_file: str, env: str) -> None:
     handler.handle_check_unblocked(Path(input_file), env)
 
 
+def _validate_domains(
+    _ctx: click.Context, _param: click.Parameter, domains: tuple[str, ...]
+) -> tuple[str, ...]:
+    """Refuse a malformed domain. It would never match, so nothing would be blocked."""
+    from deletepy.operations.domain_ops import validate_domain_format
+
+    for domain in domains:
+        if not validate_domain_format(domain):
+            raise click.BadParameter(f"'{domain}' is not a domain such as example.com")
+    return domains
+
+
 @cli.command()
 @click.argument("input_file", type=click.Path(exists=True))
 @click.argument("env", type=click.Choice(["dev", "prod"]), default="dev")
+@click.option(
+    "--allowed",
+    multiple=True,
+    callback=_validate_domains,
+    metavar="DOMAIN",
+    help="Allowed domain. Every other domain counts as blocked. Can be repeated",
+)
+@click.option(
+    "--blocked",
+    multiple=True,
+    callback=_validate_domains,
+    metavar="DOMAIN",
+    help="Blocked domain. Can be repeated",
+)
 @common_options
-def check_domains(input_file: str, env: str) -> None:
-    """Check email domains for the specified users."""
+def check_domains(
+    input_file: str, env: str, allowed: tuple[str, ...], blocked: tuple[str, ...]
+) -> None:
+    """Check users' email domains against a list of allowed or blocked domains.
+
+    The input file can contain user IDs and email addresses.
+    """
+    if not allowed and not blocked:
+        raise click.UsageError("Give at least one --allowed or --blocked domain.")
     handler = OperationHandler()
-    handler.handle_check_domains(Path(input_file), env)
+    handler.handle_check_domains(Path(input_file), env, [*allowed], [*blocked])
 
 
 @cli.command()
@@ -137,11 +170,20 @@ def fetch_emails(input_file: str, env: str) -> None:
 @click.option(
     "--dry-run", is_flag=True, help="Preview what would happen without executing"
 )
+@click.option(
+    "--provider",
+    help=(
+        "Only match identities of this provider, e.g. facebook or google-oauth2. "
+        "Without it, an ID can match accounts at several providers"
+    ),
+)
 @common_options
-def unlink_social_ids(input_file: str, env: str, dry_run: bool) -> None:
+def unlink_social_ids(
+    input_file: str, env: str, dry_run: bool, provider: str | None
+) -> None:
     """Unlink social identities from Auth0 users and delete detached accounts."""
     handler = OperationHandler()
-    handler.handle_unlink_social_ids(Path(input_file), env, dry_run)
+    handler.handle_unlink_social_ids(Path(input_file), env, dry_run, provider)
 
 
 @cli.command()
@@ -161,18 +203,21 @@ def unlink_social_ids(input_file: str, env: str, dry_run: bool) -> None:
 def cleanup_csv(input_file: str, env: str | None, output_type: str) -> None:
     """Process CSV file and extract/convert user identifiers."""
     from deletepy.utils.csv_utils import (
-        extract_identifiers_from_csv,
+        clean_identifier_file,
         write_identifiers_to_file,
     )
 
     try:
-        identifiers = extract_identifiers_from_csv(
+        identifiers, unresolved = clean_identifier_file(
             filename=str(Path(input_file)), env=env, output_type=output_type
         )
         if identifiers:
             output_file = f"cleaned_{Path(input_file).name}"
             success = write_identifiers_to_file(identifiers, output_file)
-            if success:
+            if success and unresolved:
+                click.echo(f"Wrote {len(identifiers)} identifiers to {output_file}")
+                sys.exit(1)
+            elif success:
                 click.echo(
                     f"Successfully processed {len(identifiers)} identifiers to {output_file}"
                 )
@@ -202,7 +247,9 @@ def users() -> None:
     "--dry-run", is_flag=True, help="Preview what would happen without executing"
 )
 @click.option(
-    "--rotate-password", is_flag=True, help="Rotate user passwords after operation"
+    "--rotate-password",
+    is_flag=True,
+    help="Also set a new random password for each user, before sessions are revoked",
 )
 @click.option(
     "--force-otp",
@@ -266,7 +313,9 @@ def delete(input_file: str, env: str, dry_run: bool, force_otp: bool) -> None:
     "--dry-run", is_flag=True, help="Preview what would happen without executing"
 )
 @click.option(
-    "--rotate-password", is_flag=True, help="Rotate user passwords after operation"
+    "--rotate-password",
+    is_flag=True,
+    help="Also set a new random password for each user, before sessions are revoked",
 )
 @click.option(
     "--force-otp",
@@ -291,6 +340,29 @@ def revoke_grants_only(
     )
 
 
+@users.command()
+@click.argument(
+    "input_file",
+    type=click.Path(exists=True, file_okay=True, dir_okay=False, readable=True),
+)
+@click.argument("env", type=click.Choice(["dev", "prod"]), default="dev")
+@click.option(
+    "--dry-run", is_flag=True, help="Preview what would happen without executing"
+)
+@common_options
+def rotate_password(input_file: str, env: str, dry_run: bool) -> None:
+    """Set a new random password for the specified users.
+
+    The new passwords are not shown or saved, so users must reset their
+    password to log in again. Users without a database account are skipped.
+
+    This does not revoke sessions or grants. To do that too, use
+    revoke-grants-only --rotate-password.
+    """
+    handler = OperationHandler()
+    handler.handle_user_operations(Path(input_file), env, "rotate-password", dry_run)
+
+
 @cli.group()
 def checkpoint() -> None:
     """Checkpoint management operations."""
@@ -306,6 +378,7 @@ def checkpoint() -> None:
             "batch-delete",
             "batch-block",
             "batch-revoke-grants",
+            "batch-rotate-password",
             "social-unlink",
             "check-unblocked",
             "check-domains",
@@ -334,7 +407,7 @@ def list(
 @click.option(
     "--input-file",
     type=click.Path(exists=True),
-    help="Override input file from checkpoint (optional)",
+    help="Replace the remaining items with the ones in this file (asks first)",
 )
 @common_options
 def resume(checkpoint_id: str, input_file: str | None) -> None:
@@ -398,7 +471,7 @@ def main() -> None:
         cli()
     except KeyboardInterrupt:
         click.echo(f"\n{YELLOW}Operation interrupted by user.{RESET}")
-        sys.exit(0)
+        sys.exit(1)
     except Exception as e:
         click.echo(f"{RED}Unexpected error: {e}{RESET}", err=True)
         sys.exit(1)

@@ -1,7 +1,6 @@
 from typing import Any, cast
 
 import requests
-from dotenv import load_dotenv
 
 from ..utils.logging_utils import get_logger
 from .auth0_client import create_client_from_token
@@ -25,7 +24,6 @@ def get_access_token(env: str = "dev") -> str:
         AuthConfigError: If required environment variables are missing
         requests.exceptions.RequestException: If the token request fails
     """
-    load_dotenv(override=True)
     config = get_env_config(env)
 
     client_id = config["client_id"]
@@ -143,20 +141,22 @@ def doctor(env: str = "dev", test_api: bool = False) -> dict[str, Any]:
                         "status_code": api_result.status_code,
                     },
                 )
+                result["success"] = False
                 result["api_tested"] = True
                 result["api_status"] = f"failed_{api_result.status_code}"
                 result["details"] = (
                     f"Token obtained but API access failed with status {api_result.status_code}"
                 )
 
-        logger.info(
-            "✅ Doctor check completed successfully!",
-            extra={
-                "operation": "doctor_check",
-                "status": "completed",
-                "environment": env,
-            },
-        )
+        if result["success"]:
+            logger.info(
+                "✅ Doctor check completed successfully!",
+                extra={
+                    "operation": "doctor_check",
+                    "status": "completed",
+                    "environment": env,
+                },
+            )
         return result
 
     except AuthConfigError as e:

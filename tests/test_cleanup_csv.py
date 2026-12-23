@@ -12,6 +12,7 @@ from src.deletepy.utils.csv_utils import (
     find_best_column,
     write_identifiers_to_file,
 )
+from tests.fake_auth0 import FakeAuth0, make_user
 
 
 class TestFindBestColumn:
@@ -74,6 +75,12 @@ class TestCleanIdentifier:
     def test_preserves_auth0_ids(self):
         result = clean_identifier("auth0|123456789")
         assert result == "auth0|123456789"
+
+    @pytest.mark.parametrize(
+        "user_id", ["oauth2|my__conn|42", "waad|jane_at_example.com", "ad|corp|a__b"]
+    )
+    def test_preserves_ids_of_any_provider(self, user_id):
+        assert clean_identifier(user_id) == user_id
 
     def test_preserves_normal_emails(self):
         result = clean_identifier("user@example.com")
@@ -178,6 +185,121 @@ class TestExtractIdentifiersFromCSV:
             os.unlink(temp_path)
 
 
+class TestPlainListKeepsItsFirstLine:
+    """The first line of a list is a user unless it is a known column name."""
+
+    @pytest.mark.parametrize(
+        "first",
+        ["oauth2|conn|1", "waad|abc", "10157490928027692", "jane.doe", "user123"],
+    )
+    def test_first_user_is_kept(self, tmp_path, first):
+        path = tmp_path / "ids.txt"
+        path.write_text(f"{first}\nauth0|2\nauth0|3\n")
+
+        result = extract_identifiers_from_csv(str(path), interactive=False)
+
+        assert result == [first, "auth0|2", "auth0|3"]
+
+    @pytest.mark.parametrize(
+        "header",
+        ["user_id", "User ID", '"email"', "userName", "detail.data.user_id", "id"],
+    )
+    def test_known_header_is_dropped(self, tmp_path, header):
+        path = tmp_path / "ids.csv"
+        path.write_text(f"{header}\nauth0|2\nauth0|3\n")
+
+        result = extract_identifiers_from_csv(str(path), interactive=False)
+
+        assert result == ["auth0|2", "auth0|3"]
+
+
+class TestConversionToUserIds:
+    def _cleaned(self, cli):
+        return (cli.path / "cleaned_ids.csv").read_text().splitlines()
+
+    def test_email_becomes_the_user_id(self, cli):
+        cli.auth0 = FakeAuth0(make_user("auth0|1", email="jane@example.com"))
+        cli.write("ids.csv", "Jane@example.com")
+
+        result = cli.run("cleanup-csv", "ids.csv", "dev")
+
+        assert result.exit_code == 0, result.output
+        assert self._cleaned(cli) == ["auth0|1"]
+
+    def test_unknown_email_is_kept_and_reported(self, cli):
+        cli.auth0 = FakeAuth0(make_user("auth0|1", email="jane@example.com"))
+        cli.write("ids.csv", "jane@example.com", "gone@example.com")
+
+        result = cli.run("cleanup-csv", "ids.csv", "dev")
+
+        assert result.exit_code == 1
+        assert self._cleaned(cli) == ["auth0|1", "gone@example.com"]
+        assert "could not be converted" in result.stdout
+        assert "gone@example.com" in result.stdout
+
+    def test_email_after_many_user_ids_is_converted_too(self, cli):
+        cli.auth0 = FakeAuth0(make_user("auth0|9", email="jane@example.com"))
+        ids = [f"auth0|{i}" for i in range(6)]
+        cli.write("ids.csv", *ids, "jane@example.com")
+
+        cli.run("cleanup-csv", "ids.csv", "dev")
+
+        assert self._cleaned(cli) == [*ids, "auth0|9"]
+
+    def test_failed_lookup_is_kept_and_reported(self, cli):
+        cli.auth0.intercept = lambda *_: 500
+        cli.write("ids.csv", "jane@example.com")
+
+        result = cli.run("cleanup-csv", "ids.csv", "dev")
+
+        assert result.exit_code == 1
+        assert self._cleaned(cli) == ["jane@example.com"]
+        assert "could not be converted" in result.stdout
+
+    def test_shared_username_is_not_resolved_to_the_first_user(self, cli):
+        cli.auth0 = FakeAuth0(
+            make_user("auth0|first", username="jane"),
+            make_user("auth0|second", username="jane"),
+        )
+        cli.write("ids.csv", "username", "jane")
+
+        result = cli.run("cleanup-csv", "ids.csv", "dev")
+
+        assert result.exit_code == 1
+        assert self._cleaned(cli) == ["jane"]
+        assert "auth0|first" in result.stdout
+        assert "auth0|second" in result.stdout
+
+    def test_unique_username_is_resolved(self, cli):
+        cli.auth0 = FakeAuth0(make_user("auth0|1", username="jane"))
+        cli.write("ids.csv", "username", "jane")
+
+        result = cli.run("cleanup-csv", "ids.csv", "dev")
+
+        assert result.exit_code == 0, result.output
+        assert self._cleaned(cli) == ["auth0|1"]
+
+    def test_user_without_an_email_is_reported(self, cli):
+        cli.auth0 = FakeAuth0(make_user("auth0|1", email=None))
+        cli.write("ids.csv", "auth0|1")
+
+        result = cli.run("cleanup-csv", "ids.csv", "dev", "--output-type", "email")
+
+        assert result.exit_code == 1
+        assert "could not be converted" in result.stdout
+
+    def test_one_token_is_enough_for_all_rows(self, cli):
+        cli.auth0 = FakeAuth0(
+            *(make_user(f"auth0|{i}", username=f"user__{i}") for i in range(5))
+        )
+        cli.write("ids.csv", *(f"user__{i}" for i in range(5)))
+
+        cli.run("cleanup-csv", "ids.csv", "dev")
+
+        assert self._cleaned(cli) == [f"auth0|{i}" for i in range(5)]
+        assert len(cli.tokens) == 1
+
+
 class TestWriteIdentifiersToFile:
     def test_writes_identifiers_to_file(self):
         identifiers = ["auth0|123456789", "user@example.com", "auth0|987654321"]
@@ -223,7 +345,7 @@ class TestEnvironmentQuestion:
         ):
             result = _handle_conversion(["auth0|1"], "email", env=None)
 
-        assert result == ["auth0|1"]
+        assert result == (["auth0|1"], [])
         convert.assert_not_called()
 
     def test_choosing_an_environment_fetches_from_it(self):
@@ -231,10 +353,10 @@ class TestEnvironmentQuestion:
             patch("builtins.input", return_value="PROD"),
             patch(
                 "src.deletepy.utils.csv_utils._convert_to_output_type",
-                return_value=["a@example.com"],
+                return_value=(["a@example.com"], []),
             ) as convert,
         ):
             result = _handle_conversion(["auth0|1"], "email", env=None)
 
-        assert result == ["a@example.com"]
+        assert result == (["a@example.com"], [])
         convert.assert_called_once_with(["auth0|1"], "email", "prod")

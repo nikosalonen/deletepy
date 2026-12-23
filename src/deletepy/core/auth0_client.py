@@ -2,6 +2,7 @@
 
 import random
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -11,6 +12,7 @@ from typing import Any
 import requests
 
 from .config import API_MAX_RETRIES, API_RATE_LIMIT, API_RETRY_BACKOFF_BASE, API_TIMEOUT
+from .exceptions import Auth0ManagerError, AuthenticationError
 
 
 class HttpMethod(Enum):
@@ -94,6 +96,7 @@ class Auth0Client:
         timeout: tuple[int, int] | int = API_TIMEOUT,
         max_retries: int = API_MAX_RETRIES,
         retry_backoff_base: float = API_RETRY_BACKOFF_BASE,
+        token_provider: Callable[[], str] | None = None,
     ):
         """Initialize the Auth0 client.
 
@@ -103,12 +106,15 @@ class Auth0Client:
             timeout: Request timeout as (connect, read) tuple or single value in seconds
             max_retries: Maximum number of retries for timeout/connection errors
             retry_backoff_base: Base delay in seconds for exponential backoff
+            token_provider: Fetches a new access token when the current one is
+                refused, for example because it expired during a long run
         """
         self.context = context
         self.rate_limit = rate_limit
         self.timeout = timeout
         self.max_retries = max_retries
         self.retry_backoff_base = retry_backoff_base
+        self.token_provider = token_provider
         self._last_request_time: float = 0
 
     @property
@@ -346,7 +352,44 @@ class Auth0Client:
 
         Returns:
             APIResponse: Standardized response wrapper
+
+        Raises:
+            AuthenticationError: If Auth0 refuses the token (401) and a new
+                token does not help
         """
+        response = self._send(
+            method, endpoint, params, json_data, extra_headers, operation_name
+        )
+        if response.status_code == 401 and self._renew_token():
+            response = self._send(
+                method, endpoint, params, json_data, extra_headers, operation_name
+            )
+        if response.status_code == 401:
+            raise AuthenticationError(
+                "Auth0 refused the access token", response.error_message
+            )
+        return response
+
+    def _renew_token(self) -> bool:
+        """Fetch a new access token. Returns False if there is no way to."""
+        if self.token_provider is None:
+            return False
+        try:
+            self.context.token = self.token_provider()
+        except (Auth0ManagerError, requests.exceptions.RequestException) as e:
+            raise AuthenticationError("Could not renew the access token", str(e)) from e
+        return True
+
+    def _send(
+        self,
+        method: HttpMethod,
+        endpoint: str,
+        params: dict[str, Any] | None,
+        json_data: dict[str, Any] | None,
+        extra_headers: dict[str, str] | None,
+        operation_name: str,
+    ) -> APIResponse:
+        """Send one request with the current token, retrying temporary errors."""
         url = f"{self.base_url}{endpoint}"
         headers = self._build_headers(extra_headers)
 
@@ -678,7 +721,10 @@ class Auth0Client:
 
 
 def create_client_from_token(
-    token: str, base_url: str, env: str = "dev"
+    token: str,
+    base_url: str,
+    env: str = "dev",
+    token_provider: Callable[[], str] | None = None,
 ) -> Auth0Client:
     """Factory function to create an Auth0Client from basic parameters.
 
@@ -686,9 +732,10 @@ def create_client_from_token(
         token: Auth0 access token
         base_url: Auth0 API base URL
         env: Environment name
+        token_provider: Fetches a new token when the current one is refused
 
     Returns:
         Auth0Client: Configured client instance
     """
     context = Auth0Context(token=token, base_url=base_url, env=env)
-    return Auth0Client(context)
+    return Auth0Client(context, token_provider=token_provider)

@@ -34,6 +34,22 @@ class AuthConfigError(Auth0ManagerError):
     """
 
 
+class AuthenticationError(Auth0ManagerError):
+    """Auth0 refused the access token (HTTP 401), also after renewing it.
+
+    Every later request would fail the same way, so this stops the run instead
+    of being counted as a failure of the current user.
+    """
+
+
+class UserLookupError(Auth0ManagerError):
+    """A user lookup failed, so it is unknown whether the user exists."""
+
+
+class CheckpointSaveError(Auth0ManagerError):
+    """A checkpoint could not be saved, so the run could not be resumed."""
+
+
 class FileOperationError(Auth0ManagerError):
     """File operation errors.
 
