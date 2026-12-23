@@ -525,8 +525,11 @@ Checkpoints are automatically created for these operations:
 
 - **Location**: Checkpoints are stored in `.checkpoints/` directory
 - **Format**: JSON files with structured metadata and progress tracking
-- **Backups**: Automatic backup files created during updates (`.backup` extension). If a checkpoint can't be read, its backup is used
+- **Backups**: Automatic backup files created during updates (`.backup` extension). If a checkpoint can't be read, its backup is used. A damaged checkpoint never replaces its backup
 - **No checkpoint, no changes**: A run makes no changes before its first checkpoint is saved. It stops as soon as a later save fails, for example when the disk is full
+- **Exports**: A resumed export first removes rows that were written after the last save, so no user is in the CSV file twice. If you edited the file in the meantime, nothing is removed and a warning is shown
+- **Changed checkpoints**: A resume stops if another run changed the checkpoint while you were answering its questions
+- **Older versions**: A checkpoint saved by this version can't be resumed with an older one. Checkpoints from older versions can still be resumed
 - **Cleanup**: Automatic cleanup of backup files when checkpoints are deleted
 - **Size**: Checkpoint files are typically small (1-10KB) but scale with dataset size
 
@@ -535,7 +538,7 @@ Checkpoints are automatically created for these operations:
 #### Production Safety with Checkpoints
 
 - Checkpoints preserve environment information to prevent cross-environment resume
-- Production checkpoints require the same safety confirmations when resumed
+- Production checkpoints require the same safety confirmations when resumed. An export asks again only if `--input-file` gives it other users
 - Failed production operations can be safely resumed after fixing underlying issues
 
 #### Error Recovery
@@ -575,9 +578,9 @@ deletepy cleanup-csv ids.csv prod --output-type=username
 
 - **Output type control** - Specify identifier type: `user_id`, `email`, or `username`
 - **Smart column detection** - Automatically finds the best column
-- **Plain lists** - A file without a header is read as a list of users. The first line is only skipped if it has a known column name, such as `user_id` or `email`, and no user ID or email. If a line has several values, its user ID or email is used
+- **Plain lists** - A file without a header is read as a list of users. The first line is only skipped if it has a known column name, such as `user_id` or `email`, and no user ID or email. If lines have several values, the first column with user IDs or emails is used for the whole file
 - **Auth0 API integration** - Resolves emails and encoded usernames when environment is specified
-- **Nothing is guessed with an environment** - A value that matches no user or several users, or whose lookup fails, is kept as it is and listed. The command then exits with code 1
+- **Nothing is guessed with an environment** - A value that matches no user or several users, or whose lookup fails, is kept as it is and listed. The command then exits with code 1. If Auth0 refuses the access token midway, the values converted so far are still written
 - **Encoded usernames without an environment** - `jane_at_example.com` and `jane__example.com` become `jane@example.com`. This is a guess, because the address can belong to someone else, so the changed values are listed for you to check
 - **Empty cells** - If the chosen column is empty, the row's `user_id` is looked up instead. A row without either is listed by its line number, and the command exits with code 1
 - **Rate limiting** - Proper API call throttling to prevent 429 errors

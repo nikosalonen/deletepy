@@ -5,7 +5,7 @@ import requests
 from ..utils.logging_utils import get_logger
 from .auth0_client import create_client_from_token
 from .config import API_TIMEOUT, get_env_config
-from .exceptions import AuthConfigError
+from .exceptions import AuthConfigError, AuthenticationError
 
 # Module logger
 logger = get_logger(__name__)
@@ -67,6 +67,46 @@ def get_access_token(env: str = "dev") -> str:
         raise AuthConfigError(f"Invalid JSON response from Auth0: {str(e)}") from e
 
 
+def _test_api_access(token: str, base_url: str, env: str) -> dict[str, Any]:
+    """Make one simple API call with the token.
+
+    Returns:
+        Dict[str, Any]: The fields of the doctor result that depend on the call
+    """
+    logger.info("  🌐 Testing API access...")
+    client = create_client_from_token(token, base_url, env)
+    try:
+        api_result = client.get(
+            endpoint="/api/v2/users",
+            params={"per_page": 1},
+            operation_name="doctor API test",
+        )
+        success, status_code = api_result.success, api_result.status_code
+    except AuthenticationError:
+        success, status_code = False, 401
+
+    log_details = {"operation": "api_test", "status_code": status_code}
+    if success:
+        logger.info(
+            "    ✅ API access successful", extra={**log_details, "status": "success"}
+        )
+        return {
+            "api_tested": True,
+            "api_status": "success",
+            "details": "Credentials and API access are working correctly",
+        }
+    logger.warning(
+        f"    ⚠️  API access failed with status {status_code}",
+        extra={**log_details, "status": "failed"},
+    )
+    return {
+        "success": False,
+        "api_tested": True,
+        "api_status": f"failed_{status_code}",
+        "details": f"Token obtained but API access failed with status {status_code}",
+    }
+
+
 def doctor(env: str = "dev", test_api: bool = False) -> dict[str, Any]:
     """Test if the credentials work by getting an access token and optionally testing API access.
 
@@ -110,43 +150,7 @@ def doctor(env: str = "dev", test_api: bool = False) -> dict[str, Any]:
         }
 
         if test_api:
-            logger.info("  🌐 Testing API access...")
-            client = create_client_from_token(token, config["base_url"], env)
-
-            # Make a simple API call to test the token
-            api_result = client.get(
-                endpoint="/api/v2/users",
-                params={"per_page": 1},
-                operation_name="doctor API test",
-            )
-
-            if api_result.success:
-                logger.info(
-                    "    ✅ API access successful",
-                    extra={
-                        "operation": "api_test",
-                        "status": "success",
-                        "status_code": api_result.status_code,
-                    },
-                )
-                result["api_tested"] = True
-                result["api_status"] = "success"
-                result["details"] = "Credentials and API access are working correctly"
-            else:
-                logger.warning(
-                    f"    ⚠️  API access failed with status {api_result.status_code}",
-                    extra={
-                        "operation": "api_test",
-                        "status": "failed",
-                        "status_code": api_result.status_code,
-                    },
-                )
-                result["success"] = False
-                result["api_tested"] = True
-                result["api_status"] = f"failed_{api_result.status_code}"
-                result["details"] = (
-                    f"Token obtained but API access failed with status {api_result.status_code}"
-                )
+            result.update(_test_api_access(token, config["base_url"], env))
 
         if result["success"]:
             logger.info(

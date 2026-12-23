@@ -864,6 +864,7 @@ class TestProdConfirmationGaps:
         ):
             manager = manager_cls.return_value
             manager.load_checkpoint.return_value = checkpoint
+            manager.has_changed.return_value = False
             manager.last_checkpoint = None  # the mocked run saves nothing
             handler.handle_resume_checkpoint(checkpoint.checkpoint_id, None)
         return manager, mock_client

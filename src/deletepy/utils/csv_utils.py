@@ -12,6 +12,7 @@ from ..core.auth import get_access_token
 from ..core.auth0_client import Auth0Client, create_client_from_token
 from ..core.config import get_base_url
 from ..core.exceptions import (
+    AuthenticationError,
     FileOperationError,
     UserLookupError,
 )
@@ -339,19 +340,21 @@ def _detect_file_type(first_line: str) -> str:
     return "csv"
 
 
-def _pick_identifier(cells: list[str], output_type: str) -> str:
-    """Pick the cell that identifies the user in a line without a header.
+def _pick_column(rows: list[list[str]], output_type: str) -> int:
+    """Pick the column that identifies the users in a list without a header.
 
-    A user ID or an email is certain. Without one, the first cell is used.
+    It is the first one with a user ID or an email, or else the first column.
+    The whole list uses the same column, because another cell of a line can be
+    somebody else, such as the user's manager.
     """
     checks = [_is_user_id, looks_like_email]
     if output_type == "email":
         checks.reverse()
     for check in checks:
-        for cell in cells:
-            if check(cell):
-                return cell
-    return cells[0] if cells else ""
+        matches = [i for cells in rows for i, cell in enumerate(cells) if check(cell)]
+        if matches:
+            return min(matches)
+    return 0
 
 
 def _process_plain_text(infile: TextIO, output_type: str) -> FileContent:
@@ -362,16 +365,24 @@ def _process_plain_text(infile: TextIO, output_type: str) -> FileContent:
         output_type: Type of output desired (username|email|user_id)
 
     Returns:
-        FileContent: The identifiers in the file
+        FileContent: The identifiers in the file, and lines without one
     """
     print_info("Detected plain text file with identifiers")
+    rows = [_split_cells(line) for line in infile]
+    column = _pick_column(rows, output_type)
+    if any(len(cells) > 1 for cells in rows):
+        print_info(f"The file has no header. Using column {column + 1}.")
+
     identifiers: list[str | CsvRowData] = []
-    for line in infile:
-        cell = _pick_identifier(_split_cells(line), output_type)
+    rows_without_value = []
+    for line_number, cells in enumerate(rows, start=1):
+        cell = cells[column] if column < len(cells) else ""
         cleaned = clean_identifier(cell, preserve_encoded=True)
         if cleaned:
             identifiers.append(cleaned)
-    return FileContent(identifiers)
+        elif any(cells):
+            rows_without_value.append(f"line {line_number}")
+    return FileContent(identifiers, rows_without_value=rows_without_value)
 
 
 def _process_csv_file(infile: TextIO, output_type: str) -> FileContent:
@@ -863,6 +874,36 @@ def _convert_single_identifier(
     return value
 
 
+def _convert_each(
+    items: list[str | CsvRowData], output_type: str, client: Auth0Client
+) -> tuple[list[str], dict[str, str]]:
+    """Convert identifiers one by one, and keep those that can't be converted.
+
+    Once Auth0 refuses the access token, the rest is kept without a lookup. The
+    values converted until then are still returned.
+
+    Returns:
+        Tuple of (converted, problems): all values in their original order, and
+        the reason for each one that was not converted
+    """
+    converted: list[str] = []
+    problems: dict[str, str] = {}
+    token_refused = False
+    for item in items:
+        original = item.identifier if isinstance(item, CsvRowData) else item
+        if token_refused and not _has_output_type(original, output_type):
+            converted.append(original)
+            problems[original] = "not looked up, because Auth0 refused the token"
+            continue
+        try:
+            converted.append(_convert_single_identifier(item, output_type, client))
+        except (AuthenticationError, UserLookupError, ValueError) as e:
+            token_refused = isinstance(e, AuthenticationError)
+            converted.append(original)
+            problems[original] = str(e)
+    return converted, problems
+
+
 def _convert_to_output_type(
     identifiers: list[str | CsvRowData], output_type: str, env: str
 ) -> CleanupResult:
@@ -887,15 +928,7 @@ def _convert_to_output_type(
         print_error(f"Error getting Auth0 credentials: {e}")
         return CleanupResult(originals, originals)
 
-    converted = []
-    problems: dict[str, str] = {}
-    for item, original in zip(identifiers, originals, strict=True):
-        try:
-            converted.append(_convert_single_identifier(item, output_type, client))
-        except (UserLookupError, ValueError) as e:
-            converted.append(original)
-            problems[original] = str(e)
-
+    converted, problems = _convert_each(identifiers, output_type, client)
     if problems:
         user_output(
             f"\n{len(problems)} value(s) could not be converted to {output_type} "

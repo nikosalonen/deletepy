@@ -469,7 +469,7 @@ class OperationHandler:
 
     @staticmethod
     def _confirm_export(
-        env: str, client: Auth0Client, summary: str, output_file: str
+        env: str, tenant: str | None, summary: str, output_file: str
     ) -> bool:
         """Ask before reading user data from production. Dev needs no prompt."""
         if env == "dev":
@@ -480,7 +480,7 @@ class OperationHandler:
                 "Reads user data from Auth0. Nothing in Auth0 is changed.",
                 f"Writes the results to {output_file}.",
             ],
-            tenant=client.context.domain,
+            tenant=tenant,
         )
 
     def handle_export_last_login(
@@ -498,7 +498,7 @@ class OperationHandler:
             output_file = f"users_last_login_{timestamp}.csv"
             if not self._confirm_export(
                 env,
-                client,
+                client.context.domain,
                 f"Export last login data for {count_of(len(emails), 'user')}",
                 output_file,
             ):
@@ -546,7 +546,7 @@ class OperationHandler:
             output_file = f"user_emails_{timestamp}.csv"
             if not self._confirm_export(
                 env,
-                client,
+                client.context.domain,
                 f"Fetch email addresses for "
                 f"{count_of(len(validated_user_ids), 'user ID')}",
                 output_file,
@@ -969,11 +969,12 @@ class OperationHandler:
             if input_file and not self._replace_remaining_items(checkpoint, input_file):
                 return
 
-            # Before reactivating, so a declined resume leaves the checkpoint as it was
-            if not self._resume_is_allowed(checkpoint):
+            # Before saving, so a declined resume leaves the checkpoint as it was
+            if not self._resume_is_allowed(checkpoint, has_new_items=bool(input_file)):
                 return
 
-            # The operation reads the checkpoint from disk again
+            self._approve_checkpoint(checkpoint, manager)
+
             if input_file:
                 save_checkpoint_or_stop(manager, checkpoint)
 
@@ -989,6 +990,23 @@ class OperationHandler:
 
         except Exception as e:
             self._handle_operation_error(e, "Resume checkpoint")
+
+    @staticmethod
+    def _approve_checkpoint(checkpoint: Checkpoint, manager: CheckpointManager) -> None:
+        """Let the run use this checkpoint, or exit if its file has changed.
+
+        Another run can save the file while the user answers the prompts, and the
+        answers were not about the users that are in it now.
+        """
+        if manager.has_changed(checkpoint):
+            click.echo(
+                f"{RED}Another run changed checkpoint {checkpoint.checkpoint_id} in "
+                f"the meantime, so nothing was run.{RESET} Resume it again to "
+                "continue from its current state.",
+                err=True,
+            )
+            sys.exit(1)
+        manager.approved_checkpoint = checkpoint
 
     def _replace_remaining_items(
         self, checkpoint: Checkpoint, input_file: Path
@@ -1055,7 +1073,7 @@ class OperationHandler:
         )
         sys.exit(1)
 
-    def _resume_is_allowed(self, checkpoint: Checkpoint) -> bool:
+    def _resume_is_allowed(self, checkpoint: Checkpoint, has_new_items: bool) -> bool:
         """Check the checkpoint's environment and ask for the prod confirmation.
 
         Any environment other than "dev" gets prod credentials, so an unknown
@@ -1063,6 +1081,7 @@ class OperationHandler:
 
         Args:
             checkpoint: The checkpoint being resumed
+            has_new_items: Whether its items were replaced by a new file
 
         Returns:
             bool: True if the resume may go ahead, False otherwise
@@ -1077,9 +1096,36 @@ class OperationHandler:
 
         is_batch_user_operation = checkpoint.operation_type in _BATCH_OPERATION_NAMES
         if env == "prod" and is_batch_user_operation:
-            if not self._confirm_resume_in_prod(checkpoint):
-                return False
+            return self._confirm_resume_in_prod(checkpoint)
+        if has_new_items:
+            return self._confirm_new_export_items(checkpoint)
         return True
+
+    def _confirm_new_export_items(self, checkpoint: Checkpoint) -> bool:
+        """Ask before an export reads other users than the run started with.
+
+        A resume without new items needs no prompt: the user already agreed to
+        those when the run started.
+        """
+        count = len(checkpoint.remaining_items)
+        summaries = {
+            OperationType.EXPORT_LAST_LOGIN: (
+                f"Export last login data for {count_of(count, 'user')}"
+            ),
+            OperationType.FETCH_EMAILS: (
+                f"Fetch email addresses for {count_of(count, 'user ID')}"
+            ),
+        }
+        summary = summaries.get(checkpoint.operation_type)
+        if summary is None:
+            return True
+        env = checkpoint.config.environment
+        return self._confirm_export(
+            env,
+            self._tenant_for_env(env),
+            summary,
+            checkpoint.config.output_file or "a new CSV file",
+        )
 
     def _dispatch_checkpoint_resume(
         self, checkpoint: Checkpoint, checkpoint_manager: CheckpointManager

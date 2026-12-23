@@ -9,7 +9,10 @@ from pathlib import Path
 from typing import Any
 
 # Current software version for checkpoint compatibility
-CURRENT_VERSION = "1.0.0"
+# 1.1.0 added users found by a search, the --provider filter and the size of an
+# export. Version 1.0.0 would ignore these, so it must refuse such a checkpoint.
+CURRENT_VERSION = "1.1.0"
+_RESUMABLE_VERSIONS = ("1.0.0", CURRENT_VERSION)
 
 
 class OperationType(Enum):
@@ -195,7 +198,9 @@ class Checkpoint:
     # True while changes are still to be made after the last item is processed.
     # unlink-social-ids first looks up every ID and only then changes users.
     changes_pending: bool = False
-    version: str = "1.0.0"
+    # Exports: size of the CSV file in bytes when the last batch was saved
+    output_size: int | None = None
+    version: str = CURRENT_VERSION
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for JSON serialization."""
@@ -211,6 +216,7 @@ class Checkpoint:
             "remaining_items": self.remaining_items,
             "processed_items": self.processed_items,
             "changes_pending": self.changes_pending,
+            "output_size": self.output_size,
             "version": self.version,
         }
 
@@ -257,6 +263,7 @@ class Checkpoint:
             remaining_items=data.get("remaining_items", []),
             processed_items=data.get("processed_items", []),
             changes_pending=data.get("changes_pending", False),
+            output_size=data.get("output_size"),
             version=data.get("version", "1.0.0"),
         )._start_over_if_results_are_missing(data.get("results", {}))
 
@@ -353,9 +360,7 @@ class Checkpoint:
 
     def _is_version_compatible(self) -> bool:
         """Check if checkpoint version is compatible with current software version."""
-        # For now, we only support exact version match
-        # In the future, this could be extended to support version ranges
-        return self.version == CURRENT_VERSION
+        return self.version in _RESUMABLE_VERSIONS
 
     def get_summary(self) -> dict[str, Any]:
         """Get checkpoint summary."""

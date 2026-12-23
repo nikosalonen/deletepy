@@ -363,6 +363,23 @@ class TestConversionToUserIds:
 
         assert self._cleaned(cli) == ["jane@work.fi", "bob@example.com"]
 
+    def test_refused_token_keeps_the_values_already_converted(self, cli):
+        emails = [f"{name}@example.com" for name in "abc"]
+        cli.auth0 = FakeAuth0(
+            *(make_user(f"auth0|{email[0]}", email=email) for email in emails)
+        )
+        cli.auth0.intercept = lambda method, path, params: (
+            None if params.get("email") == emails[0] else 401
+        )
+        cli.write("ids.csv", *emails, "auth0|d")
+
+        result = cli.run("cleanup-csv", "ids.csv", "dev")
+
+        assert result.exit_code == 1
+        assert self._cleaned(cli) == ["auth0|a", *emails[1:], "auth0|d"]
+        assert "2 value(s) could not be converted" in result.stdout
+        assert len(cli.auth0.calls) == 3, "one user, then one refusal and its retry"
+
     def test_decoding_without_an_environment_is_called_a_guess(self, cli):
         cli.write("ids.csv", "jane_at_example.com")
 
@@ -428,6 +445,27 @@ class TestListWithSeveralColumns:
                 "user_id": ["auth0|1", "auth0|2"],
                 "number": ["10157490928027692", "10157490928027693"],
             }[expected]
+        )
+
+    @pytest.mark.parametrize(
+        ("lines", "expected"),
+        [
+            (["auth0|1,auth0|boss", "broken,auth0|boss"], ["auth0|1", "broken"]),
+            (["broken,auth0|boss", "auth0|1,auth0|boss"], ["broken", "auth0|1"]),
+            (["auth0|1,boss@example.com", ",boss@example.com"], ["auth0|1"]),
+        ],
+    )
+    def test_user_is_never_taken_from_another_column(self, cli, lines, expected):
+        """The second column can be somebody else, such as the user's manager."""
+        cli.auth0 = FakeAuth0(make_user("auth0|boss"))
+        cli.write("ids.csv", *lines)
+
+        result = cli.run("cleanup-csv", "ids.csv", "dev")
+
+        assert result.exit_code == 1
+        assert (cli.path / "cleaned_ids.csv").read_text().splitlines() == expected
+        assert ("broken: no such user" if "broken" in expected else "line 2") in (
+            result.stdout
         )
 
     def test_email_output_takes_the_email_of_a_line(self, tmp_path):

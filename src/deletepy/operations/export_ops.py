@@ -1,6 +1,7 @@
 """Export operations for Auth0 user management."""
 
 import csv
+import io
 import os
 from dataclasses import dataclass
 from datetime import datetime
@@ -586,6 +587,52 @@ def _handle_export_error(
     )
 
 
+def _prepare_output_file(checkpoint: Checkpoint) -> bool:
+    """Get the CSV file ready for the next batch.
+
+    Returns:
+        bool: True if the batch starts a new file, which needs a header
+
+    Raises:
+        ValueError: If the checkpoint has no output file
+    """
+    output_file = checkpoint.config.output_file
+    if output_file is None:
+        raise ValueError(
+            "output_file should be validated during checkpoint creation/loading"
+        )
+    if checkpoint.progress.current_batch == 0 or not os.path.exists(output_file):
+        return True
+    _drop_unsaved_rows(checkpoint, output_file)
+    return False
+
+
+def _drop_unsaved_rows(checkpoint: Checkpoint, output_file: str) -> None:
+    """Remove rows that were written after the checkpoint was last saved.
+
+    Their users are still waiting in the checkpoint, so they are exported again.
+    If the file has rows of anyone else, somebody edited it and it is left alone.
+    """
+    saved_size = checkpoint.output_size
+    if saved_size is None or os.path.getsize(output_file) <= saved_size:
+        return
+
+    with open(output_file, "r+b") as csvfile:
+        csvfile.seek(saved_size)
+        added = csvfile.read().decode("utf-8", errors="replace")
+        rows = list(csv.reader(io.StringIO(added, newline="")))
+        # A full disk can cut off the last row, so its user is not readable
+        complete_rows = rows if added.endswith("\n") else rows[:-1]
+        if {row[0] for row in complete_rows if row} <= set(checkpoint.remaining_items):
+            csvfile.truncate(saved_size)
+            print_info(f"Removed {len(rows)} unsaved rows, to export them again")
+            return
+    print_warning(
+        f"{output_file} was edited after the last checkpoint, so nothing was "
+        "removed from it. Some users can be in it twice."
+    )
+
+
 def _process_export_with_checkpoints(
     checkpoint: Checkpoint,
     client: Auth0Client,
@@ -603,19 +650,9 @@ def _process_export_with_checkpoints(
     """
     batch_size = checkpoint.progress.batch_size
 
-    # Validate output_file is not None (should be guaranteed by validation)
-    if checkpoint.config.output_file is None:
-        raise ValueError(
-            "output_file should be validated during checkpoint creation/loading"
-        )
-
+    write_headers = _prepare_output_file(checkpoint)
     print_info(f"Processing {len(checkpoint.remaining_items)} remaining emails...")
-
-    # Determine starting batch number and write mode
     current_batch_num = checkpoint.progress.current_batch + 1
-    write_headers = (
-        current_batch_num == 1 or not Path(checkpoint.config.output_file).exists()
-    )
 
     # Process remaining emails in batches
     remaining_emails = checkpoint.remaining_items.copy()
@@ -699,6 +736,7 @@ def _process_single_export_batch(
         processed_items=batch_emails,
         results_update=results_update,
     )
+    checkpoint.output_size = os.path.getsize(output_file)
     save_checkpoint_or_stop(checkpoint_manager, checkpoint)
     return None
 
@@ -1030,19 +1068,9 @@ def _process_fetch_emails_with_checkpoints(
 
     batch_size = checkpoint.progress.batch_size
 
-    # Validate output_file is not None
-    if checkpoint.config.output_file is None:
-        raise ValueError(
-            "output_file should be validated during checkpoint creation/loading"
-        )
-
+    write_headers = _prepare_output_file(checkpoint)
     print_info(f"Processing {len(checkpoint.remaining_items)} remaining user IDs...")
-
-    # Determine starting batch number and write mode
     current_batch_num = checkpoint.progress.current_batch + 1
-    write_headers = (
-        current_batch_num == 1 or not Path(checkpoint.config.output_file).exists()
-    )
 
     # Process remaining user IDs in batches
     remaining_user_ids = checkpoint.remaining_items.copy()
@@ -1126,6 +1154,7 @@ def _process_single_fetch_batch(
         processed_items=batch_user_ids,
         results_update=results_update,
     )
+    checkpoint.output_size = os.path.getsize(output_file)
     save_checkpoint_or_stop(checkpoint_manager, checkpoint)
     return None
 

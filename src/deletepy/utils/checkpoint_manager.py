@@ -10,6 +10,7 @@ from rich.table import Table
 from rich.text import Text
 
 from ..models.checkpoint import (
+    CURRENT_VERSION,
     BatchProgress,
     Checkpoint,
     CheckpointStatus,
@@ -31,6 +32,10 @@ from ..utils.rich_utils import get_console
 
 class CheckpointManager:
     """Manages checkpoint operations for resumable batch processing."""
+
+    # The checkpoint a user agreed to resume. The run uses this one, not the
+    # file, which another run may have changed since.
+    approved_checkpoint: Checkpoint | None = None
 
     def __init__(self, checkpoint_dir: str | Path = ".checkpoints"):
         """Initialize checkpoint manager.
@@ -99,13 +104,9 @@ class CheckpointManager:
         self.last_checkpoint = checkpoint
         try:
             checkpoint.updated_at = datetime.now()
+            checkpoint.version = CURRENT_VERSION
             checkpoint_path = self.get_checkpoint_path(checkpoint.checkpoint_id)
-
-            # Create backup if checkpoint already exists
-            if checkpoint_path.exists():
-                backup_path = checkpoint_path.with_suffix(".json.backup")
-                shutil.copy2(checkpoint_path, backup_path)
-
+            self._back_up(checkpoint_path)
             checkpoint.save_to_file(checkpoint_path)
 
             # Checkpoint saves are automatic - only log at DEBUG level
@@ -119,6 +120,27 @@ class CheckpointManager:
         except Exception as e:
             print_error(f"Failed to save checkpoint {checkpoint.checkpoint_id}: {e}")
             return False
+
+    @staticmethod
+    def _back_up(checkpoint_path: Path) -> None:
+        """Copy a checkpoint file to its backup, unless the file is damaged.
+
+        The run may have been recovered from the backup, and then the backup is
+        the only good copy until the new file is written.
+        """
+        try:
+            Checkpoint.load_from_file(checkpoint_path)
+        except Exception:
+            return
+        shutil.copy2(checkpoint_path, checkpoint_path.with_suffix(".json.backup"))
+
+    def has_changed(self, checkpoint: Checkpoint) -> bool:
+        """Check if another run saved or deleted a checkpoint after it was loaded."""
+        path = self.get_checkpoint_path(checkpoint.checkpoint_id)
+        try:
+            return self._read_checkpoint(path).updated_at != checkpoint.updated_at
+        except Exception:
+            return True
 
     def load_checkpoint(self, checkpoint_id: str) -> Checkpoint | None:
         """Load a checkpoint from disk.

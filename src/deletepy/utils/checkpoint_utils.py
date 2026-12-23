@@ -97,7 +97,9 @@ def try_load_checkpoint(
     if not checkpoint_id:
         return None
 
-    checkpoint = checkpoint_manager.load_checkpoint(checkpoint_id)
+    checkpoint = checkpoint_manager.approved_checkpoint
+    if checkpoint is None or checkpoint.checkpoint_id != checkpoint_id:
+        checkpoint = checkpoint_manager.load_checkpoint(checkpoint_id)
     if not checkpoint:
         print_warning(
             f"Could not load checkpoint {checkpoint_id}, starting fresh",

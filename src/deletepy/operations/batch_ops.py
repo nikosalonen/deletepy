@@ -1032,7 +1032,7 @@ def _finalize_checkpoint_completion(
         operation_name: Name of the operation for logging
     """
     checkpoint.status = CheckpointStatus.COMPLETED
-    checkpoint_manager.save_checkpoint(checkpoint)
+    save_checkpoint_or_stop(checkpoint_manager, checkpoint)
     print_success(f"{operation_name} completed! Checkpoint: {checkpoint.checkpoint_id}")
 
 
@@ -1328,7 +1328,7 @@ def _finish_social_unlink(
     """
     if failures is None:
         checkpoint_manager.mark_checkpoint_cancelled(checkpoint)
-        checkpoint_manager.save_checkpoint(checkpoint)
+        save_checkpoint_or_stop(checkpoint_manager, checkpoint)
         return None
 
     results = checkpoint.results
