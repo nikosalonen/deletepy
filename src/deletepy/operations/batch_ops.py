@@ -112,8 +112,8 @@ def categorize_users(
         Tuple containing:
         - users_to_delete: Users that should be deleted
         - identities_to_unlink: Users where only the identity should be unlinked
-        - auth0_main_protected: Multi-identity users whose main identity is a
-          database account (protected)
+        - auth0_main_protected: Users where the ID belongs to a database
+          identity, or who would be deleted if auto_delete were on
     """
     users_to_delete = []
     identities_to_unlink = []
@@ -129,18 +129,11 @@ def categorize_users(
             reason = (
                 "Main identity (protected)"
                 if not auto_delete
-                else _database_reason(user)
+                else "The ID belongs to a database identity"
             )
             auth0_main_protected.append(_create_user_record(user, reason))
 
     return users_to_delete, identities_to_unlink, auth0_main_protected
-
-
-def _database_reason(user: dict[str, Any]) -> str:
-    """Say which database identity protects the user."""
-    if _has_database_main_identity(user.get("identities", [])):
-        return "Database main identity"
-    return "The ID belongs to a database identity"
 
 
 def _determine_user_category(user: dict[str, Any], auto_delete: bool) -> str:
@@ -175,9 +168,8 @@ def _determine_user_category(user: dict[str, Any], auto_delete: bool) -> str:
         # Only one identity - this is the main identity
         return "delete" if auto_delete else "protected"
 
-    # Multiple identities - protect users whose main account is a database one
-    if _has_database_main_identity(identities):
-        return "protected"
+    # Multiple identities - remove only the social one. This includes users
+    # whose main identity is a database account: the account itself stays.
     return "unlink"
 
 
@@ -215,28 +207,6 @@ def _is_main_identity(identities: list[dict[str, Any]]) -> bool:
         bool: True if this is the main/only identity
     """
     return len(identities) == 1
-
-
-def _has_database_main_identity(identities: list[dict[str, Any]]) -> bool:
-    """Check if the user's main identity is a database (username and password) one.
-
-    Auth0 lists the main identity first. Database identities have provider
-    "auth0" whatever the connection is named (e.g.
-    "Username-Password-Authentication"), so match on the provider.
-
-    Args:
-        identities: List of user identities
-
-    Returns:
-        bool: True if the first identity is a non-social "auth0" identity
-    """
-    if not identities:
-        return False
-    main_identity = identities[0]
-    return (
-        main_identity.get("provider") == _DATABASE_PROVIDER
-        and main_identity.get("isSocial", False) is False
-    )
 
 
 def _create_user_record(user: dict[str, Any], reason: str) -> dict[str, str]:

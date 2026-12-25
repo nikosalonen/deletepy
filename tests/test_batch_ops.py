@@ -476,32 +476,48 @@ def _social_identity(provider: str, user_id: str) -> dict[str, object]:
     }
 
 
-def test_database_primary_user_is_protected():
-    """A user with a database identity is protected, whatever the connection is named."""
-    user = {
-        "user_id": "auth0|abc123",
-        "social_id": "123",
-        "identities": [_database_identity(), _social_identity("google-oauth2", "123")],
-    }
-
-    assert _determine_user_category(user, auto_delete=True) == "protected"
-
-
-def test_protected_record_names_the_database_main_identity():
-    user = {
+def _database_user_with_facebook() -> dict[str, object]:
+    return {
         "user_id": "auth0|abc123",
         "email": "a@example.com",
         "social_id": "123",
-        "identities": [_database_identity(), _social_identity("google-oauth2", "123")],
+        "identities": [_database_identity(), _social_identity("facebook", "123")],
     }
 
-    _, _, protected = categorize_users([user])
 
-    assert protected[0]["reason"] == "Database main identity"
+def test_database_main_user_is_unlinked_not_protected():
+    """A database user loses the linked social identity but keeps the account."""
+    to_delete, to_unlink, protected = categorize_users([_database_user_with_facebook()])
+
+    assert (to_delete, protected) == ([], [])
+    assert to_unlink[0]["user_id"] == "auth0|abc123"
+    assert to_unlink[0]["matching_provider"] == "facebook"
+
+
+def test_database_user_unlink_deletes_only_the_detached_social_account(mock_client):
+    """Unlink facebook from the database user, then delete facebook|123."""
+    mock_client.unlink_identity.return_value = APIResponse(
+        success=True, status_code=200, data=[]
+    )
+    mock_client.get_user.return_value = APIResponse(
+        success=True, status_code=200, data={"identities": [_database_identity()]}
+    )
+    _, to_unlink, _ = categorize_users([_database_user_with_facebook()])
+
+    with patch(
+        "src.deletepy.operations.batch_ops.delete_user", return_value=True
+    ) as mock_delete:
+        results = _handle_identity_unlinking(to_unlink, mock_client)
+
+    mock_client.unlink_identity.assert_called_once_with(
+        "auth0%7Cabc123", "facebook", "123"
+    )
+    mock_delete.assert_called_once_with("facebook|123", mock_client)
+    assert (results["unlinked_count"], results["failures"]) == (1, [])
 
 
 def test_social_main_user_with_database_secondary_is_unlinked():
-    """Only the main (first) identity decides protection."""
+    """The order of the identities does not matter."""
     user = {
         "user_id": "google-oauth2|g1",
         "social_id": "fb1",

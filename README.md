@@ -627,12 +627,11 @@ deletepy cleanup-csv ids.csv prod --output-type=username
 DeletePy provides sophisticated social identity management:
 
 - **Single Identity Users**: Users with only the matching social identity are deleted entirely
-- **Multi-Identity Users**: Only the matching social identity is unlinked, preserving the user account
+- **Multi-Identity Users**: Only the matching social identity is unlinked, preserving the user account. This includes users whose main identity is a database (username and password) account
 - **Detached Identity Cleanup**: After unlinking, if a user has no remaining identities, the user is automatically deleted
 - **Detached Social User Deletion**: Separate user accounts that have the unlinked social ID as their primary identity are automatically deleted
 - **Provider Filter**: Providers hand out IDs independently, so the same number can belong to different people at Facebook and GitHub. Use `--provider facebook` to match only one provider. Without it, the run warns when an ID matches accounts at several providers.
-- **Database Accounts**: An ID that only matches a database account is never deleted or unlinked
-- **Protected Users**: Multi-identity users whose main identity is a database (username and password) account are skipped, and their social identity stays linked. This works whatever the database connection is named. The run lists these users as a warning.
+- **Protected Users**: An ID that only matches a database identity is never deleted or unlinked. The run lists these users as a warning
 - **Renamed Connections**: Unlinking uses the identity's provider (e.g. `google-oauth2`), so social connections with custom names work too
 - **Production Safety**: After the lookups, the run shows how many users will be deleted and unlinked, and you type `unlink` to go ahead
 - **Checked Again Before a Delete**: Each user is fetched right before the delete. A user who has linked another identity since the search is kept and listed as a failure
@@ -736,7 +735,7 @@ deletepy unlink-social-ids social_ids.txt dev --dry-run
 
 - **Users to Delete**: Users where the social ID is their only/main identity
 - **Identities to Unlink**: Users with multiple identities where only the social identity will be removed
-- **Protected Users**: Multi-identity users whose main identity is a database account (will be skipped)
+- **Protected Users**: Users where the ID belongs to a database identity, not a social one (will be skipped)
 - **Detailed Reasoning**: Why each user falls into their category
 - **Operation Counts**: Total numbers for each type of operation
 

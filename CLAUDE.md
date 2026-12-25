@@ -198,8 +198,8 @@ To maintain code readability and testability, follow these rules for function co
 The `unlink-social-ids` operation provides sophisticated identity management:
 
 - **Single Identity Users**: Users with only the matching social identity are deleted entirely
-- **Multi-Identity Users**: Only the matching social identity is unlinked, preserving the user account
-- **Protected Users**: Users with Auth0 as main identity are protected from deletion
+- **Multi-Identity Users**: Only the matching social identity is unlinked, preserving the user account. This includes users whose main identity is a database account. The detached social account that Auth0 leaves behind is then deleted
+- **Protected Users**: Users where the ID belongs to a database identity, not a social one, are skipped
 - Production operations require explicit confirmation with operation counts
 
 ### Auth0 API Requirements
